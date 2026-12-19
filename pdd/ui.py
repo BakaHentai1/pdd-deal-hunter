@@ -6,13 +6,14 @@ _BOUNDS = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
 
 class Node:
-    __slots__ = ("text", "desc", "rid", "cls", "bounds", "clickable", "children", "parent")
+    __slots__ = ("text", "desc", "rid", "cls", "pkg", "bounds", "clickable", "children", "parent")
 
     def __init__(self, attrs, parent=None):
         self.text = (attrs.get("text") or "").strip()
         self.desc = (attrs.get("content-desc") or "").strip()
         self.rid = attrs.get("resource-id") or ""
         self.cls = attrs.get("class") or ""
+        self.pkg = attrs.get("package") or ""
         m = _BOUNDS.search(attrs.get("bounds") or "")
         self.bounds = tuple(int(v) for v in m.groups()) if m else (0, 0, 0, 0)
         self.clickable = attrs.get("clickable") == "true"
@@ -103,3 +104,9 @@ def clickable_labels(nodes):
             if t:
                 out.append((" | ".join(t), n.center))
     return out
+
+
+def screen_package(nodes):
+    """Пакет приложения, которому принадлежит экран (по самому большому узлу)."""
+    best = max((n for n in nodes if n.pkg), key=lambda n: n.area, default=None)
+    return best.pkg if best else ""

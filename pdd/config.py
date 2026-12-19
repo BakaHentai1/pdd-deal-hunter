@@ -38,7 +38,8 @@ DEFAULTS = {
         {"name": "home", "title": "Главная (рекомендации)", "path": [], "pages": 2, "kind": "products"},
         {"name": "flash", "title": "限时秒杀 — ограниченные акции", "path": ["限时秒杀"], "pages": 3, "kind": "products"},
         {"name": "nine", "title": "9块9特卖 — ежедневные скидки", "path": ["9块9特卖"], "pages": 3, "kind": "products"},
-        {"name": "subsidy", "title": "百亿补贴 — субсидии платформы", "path": ["百亿补贴"], "pages": 3, "kind": "products"},
+        {"name": "subsidy", "title": "政府补贴 — субсидии", "path": ["政府补贴"], "pages": 3, "kind": "products"},
+        {"name": "coupon_center", "title": "点我领券 — купоны платформы", "path": ["点我领券"], "pages": 2, "kind": "coupons"},
         {"name": "my_coupons", "title": "Мои купоны", "path": ["个人中心", "优惠券"], "pages": 2, "kind": "coupons"},
     ],
 }

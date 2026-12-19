@@ -67,8 +67,9 @@ def main():
         print("1) Доступ:", dev.whoami())
         print("2) Экран:", dev.screen_size(), "| состояние:", dev.health())
         print("3) Запускаю Pinduoduo…")
+        print("   (не переключайся в другие приложения ~30 сек)")
         dev.launch()
-        print("   На экране:", dev.foreground())
+        print("   На экране: Pinduoduo ✅")
         print("4) Читаю экран…")
         nodes = show_screen(dev)
         total = {}

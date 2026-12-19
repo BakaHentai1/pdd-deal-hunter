@@ -103,19 +103,39 @@ class Device:
                 "locked": self.is_locked(), "foreground": self.foreground()}
 
     # ---------- действия ----------
-    def launch(self):
-        self.sh(f"monkey -p {self.pkg} -c android.intent.category.LAUNCHER 1")
-        time.sleep(self.cfg["launch_wait"])
+    def _component(self):
+        if not getattr(self, "_comp", None):
+            out = self.sh(f"cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {self.pkg}")
+            m = re.findall(r"^\s*(" + re.escape(self.pkg) + r"/\S+)\s*$", out, re.M)
+            self._comp = m[-1] if m else ""
+        return self._comp
+
+    def launch(self, tries=3):
+        """Вывести Pinduoduo на передний план и убедиться в этом по содержимому экрана."""
+        for i in range(tries):
+            comp = self._component()
+            if comp:
+                self.sh(f"am start -n {comp} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+                        f"-f 0x10200000")
+            else:
+                self.sh(f"monkey -p {self.pkg} -c android.intent.category.LAUNCHER 1")
+            time.sleep(self.cfg["launch_wait"] if i == 0 else 3)
+            if self.in_app():
+                return True
+            log.info("Pinduoduo ещё не на экране (попытка %d)", i + 1)
+        raise DeviceError("не удалось вывести Pinduoduo на экран — не переключай приложения во время работы")
 
     def in_app(self):
-        return self.foreground() == self.pkg
+        try:
+            _, nodes = self.dump(retries=1)
+        except DeviceError:
+            return self.foreground() == self.pkg
+        return ui.screen_package(nodes) == self.pkg
 
     def ensure_app(self):
         if not self.in_app():
             log.info("Pinduoduo не на экране — запускаю")
             self.launch()
-        if not self.in_app():
-            raise DeviceError("не удалось вывести Pinduoduo на экран (foreground=%s)" % self.foreground())
 
     def tap(self, x, y):
         self.sh(f"input tap {int(x)} {int(y)}")
