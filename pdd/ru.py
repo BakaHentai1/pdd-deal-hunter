@@ -1,0 +1,136 @@
+"""Всё на русском: словарь частых терминов Pinduoduo + перевод названий через Google Translate (без ключа).
+
+Переводы кэшируются в базе, поэтому одно и то же название переводится один раз.
+Если сети нет — показываем словарный перевод, а остальное оставляем как есть.
+"""
+import json
+import logging
+import re
+import urllib.parse
+import urllib.request
+
+log = logging.getLogger("pdd.ru")
+
+_NUM = r"(\d+(?:\.\d+)?)"
+
+# Значки и условия, которые встречаются на карточках
+GLOSSARY = {
+    "百亿补贴": "субсидия платформы (百亿补贴)", "政府补贴": "госсубсидия", "国家补贴": "госсубсидия",
+    "官方补贴": "субсидия платформы", "无门槛": "без минимальной суммы", "优惠券": "купон", "店铺券": "купон магазина",
+    "平台券": "купон платформы", "领券": "взять купон", "券": "купон", "包邮": "бесплатная доставка",
+    "秒杀": "флеш-распродажа", "限时": "ограничено по времени", "新人": "для новых покупателей",
+    "特价": "спеццена", "先用后付": "оплата после получения", "退货包运费": "бесплатный возврат",
+    "极速退款": "быстрый возврат денег", "假一赔十": "за подделку вернут в 10 раз больше",
+    "7天无理由": "возврат 7 дней без причины", "七天无理由": "возврат 7 дней без причины",
+    "坏了包退": "вернут, если сломается", "品牌": "бренд", "官方": "официальный", "正品": "оригинал",
+    "品牌授权": "авторизованный продавец бренда", "黑标": "проверенный бренд (黑标)", "大牌": "известный бренд",
+    "源头工厂": "напрямую с фабрики", "金牌店铺": "золотой магазин", "品质": "качество",
+    "官方旗舰店": "официальный флагманский магазин", "旗舰店": "флагманский магазин бренда",
+    "专卖店": "фирменный магазин", "专营店": "мультибрендовый магазин", "品牌店": "магазин бренда",
+    "直降": "прямое снижение цены", "多件": "скидка за несколько штук",
+}
+
+
+def promo_ru(p):
+    """«满20减3» → «−¥3 при заказе от ¥20» и т. п."""
+    m = re.fullmatch(r"满" + _NUM + r"减" + _NUM, p)
+    if m:
+        return f"−¥{m.group(2)} при заказе от ¥{m.group(1)}"
+    m = re.fullmatch(r"立减" + _NUM + r"元?", p)
+    if m:
+        return f"сразу −¥{m.group(1)}"
+    m = re.fullmatch(_NUM + r"折", p)
+    if m:
+        v = float(m.group(1))
+        return f"скидка {round(100 - v * 10)}%" if v <= 10 else p
+    m = re.fullmatch(r"买(\d+)送(\d+)", p)
+    if m:
+        return f"купи {m.group(1)}, получи {m.group(2)} в подарок"
+    m = re.fullmatch(r"直降" + _NUM, p)
+    if m:
+        return f"цена снижена на ¥{m.group(1)}"
+    return GLOSSARY.get(p, p)
+
+
+def sold_ru(s):
+    from .quality import parse_count
+    if not s:
+        return ""
+    m = re.search(r"(已拼|已售|已抢|好评|评价|回头客|人付款|人已买)", s)
+    n = parse_count(s[m.end():]) if m else parse_count(s)
+    if not n and m:
+        n = parse_count(s[:m.start()][-12:])
+    if not n:
+        return ""
+    num = f"{n:,}".replace(",", " ")
+    if "好评" in s or "评价" in s:
+        return f"{num} отзывов"
+    if "回头客" in s:
+        return f"{num} повторных покупателей"
+    return f"продано {num} шт."
+
+
+def shop_type_ru(t):
+    return GLOSSARY.get(t, t)
+
+
+# ---------- машинный перевод ----------
+_cache = {}
+DB = None  # монитор подставляет базу для кэша переводов
+
+
+def _gtx(texts):
+    q = "\n".join(t.replace("\n", " ") for t in texts)
+    url = ("https://translate.googleapis.com/translate_a/single?client=gtx&sl=zh-CN&tl=ru&dt=t&q="
+           + urllib.parse.quote(q))
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    out = "".join(seg[0] for seg in data[0] if seg and seg[0])
+    lines = out.split("\n")
+    return lines if len(lines) == len(texts) else None
+
+
+def translate(texts, db=None):
+    """Перевести список строк. Возвращает список той же длины (при ошибке — исходные строки)."""
+    db = db if db is not None else DB
+    res = list(texts)
+    todo = []
+    for i, t in enumerate(texts):
+        if not t or not re.search(r"[\u4e00-\u9fff]", t):
+            continue
+        if t in _cache:
+            res[i] = _cache[t]
+            continue
+        if db is not None:
+            hit = db.get("tr:" + t)
+            if hit:
+                _cache[t] = res[i] = hit
+                continue
+        todo.append(i)
+    # пачками по ~1500 символов
+    batch, size = [], 0
+    for i in todo + [None]:
+        if i is not None and size + len(texts[i]) < 1500:
+            batch.append(i)
+            size += len(texts[i]) + 1
+            continue
+        if batch:
+            try:
+                tr = _gtx([texts[j] for j in batch])
+                if tr is None:  # строки склеились — переводим по одной
+                    tr = [(_gtx([texts[j]]) or [texts[j]])[0] for j in batch]
+                for j, v in zip(batch, tr):
+                    v = v.strip() or texts[j]
+                    _cache[texts[j]] = res[j] = v
+                    if db is not None:
+                        db.set("tr:" + texts[j], v)
+            except Exception as e:
+                log.warning("перевод не удался: %s", e)
+                return res
+        batch, size = ([i], len(texts[i])) if i is not None else ([], 0)
+    return res
+
+
+def tr1(text, db=None):
+    return translate([text], db)[0]

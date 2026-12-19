@@ -1,6 +1,7 @@
 """Обход разделов, анализ, уведомления, планировщик и управление через Telegram."""
 import json
 import logging
+import re
 import os
 import urllib.parse
 import random
@@ -9,7 +10,7 @@ import time
 from datetime import datetime
 
 from . import config as config_mod
-from . import currency, extract, quality, translate, ui
+from . import currency, extract, quality, review, ru, translate, ui
 from .db import DB
 from .device import Device, DeviceError
 from .telegram import Telegram
@@ -29,37 +30,65 @@ def fmt_price(v, tenge=True):
 
 
 def fmt_product(p, head=""):
-    lines = [head + p["title"]] if head else [p["title"]]
-    pr = f"Итог: {fmt_price(p['final_price'])}"
-    if p.get("original_price"):
-        pr += f"  (было {fmt_price(p['original_price'])}, −{p.get('discount_percent', 0)}%)"
+    title_ru = ru.tr1(p["title"])
+    lines = [head + title_ru]
+    pr = f"Цена: {fmt_price(p['final_price'])}"
+    if p.get("original_price") and p.get("discount_percent"):
+        pr += f", было {fmt_price(p['original_price'], False)} (−{p['discount_percent']}%)"
     lines.append(pr)
     if p.get("coupon_price"):
-        lines.append(f"Цена после купона (券后): {fmt_price(p['coupon_price'])} — нажми 领券 на странице товара")
-    if p.get("promos"):
-        lines.append("Условия: " + ", ".join(p["promos"]))
+        lines.append("🎟 Цена уже с купоном — возьми купон на странице товара (кнопка 领券)")
+    promos = [ru.promo_ru(x) for x in p.get("promos") or [] if x not in ("券", "优惠券", "领券")]
+    if promos:
+        lines.append("Акции: " + ", ".join(dict.fromkeys(promos)))
     if p.get("brand"):
-        lines.append(f"Бренд: {p['brand']}")
+        b = p["brand"]
+        b_ru = b if not re.search(r"[\u4e00-\u9fff]", b) else ru.tr1(b)
+        lines.append(f"Бренд: {b_ru}")
     if p.get("quality") is not None:
-        q = f"Качество: {p['quality']}/100"
+        q = f"Оценка качества: {p['quality']}/100"
         if p.get("shop"):
-            q += f" · Магазин: {p['shop']}"
-        if p.get("quality_note"):
-            q += f" ({p['quality_note']})"
+            q += f"\nМагазин: {ru.tr1(p['shop'])}"
+            if p.get("shop_type"):
+                q += f" — {ru.shop_type_ru(p['shop_type'])}"
         lines.append(q)
     if p.get("page_coupons"):
-        lines.append("Купоны на странице: " + "; ".join(
-            f"{fmt_price(c['amount'])}" + (" без порога" if c["min_order"] == 0 else
-                                           (f" от {fmt_price(c['min_order'])}" if c["min_order"] else ""))
+        lines.append("Купоны магазина: " + "; ".join(
+            f"{fmt_price(c['amount'], False)}" + (" без минимальной суммы" if c["min_order"] == 0 else
+                                                  (f" от {fmt_price(c['min_order'], False)}" if c["min_order"] else ""))
             for c in p["page_coupons"][:4]))
-    if p.get("sold"):
-        lines.append(p["sold"])
+    sold = ru.sold_ru(p.get("sold"))
+    if sold:
+        lines.append(sold.capitalize())
     gid = p.get("goods_id")
     if gid:
         lines.append(f"Открыть: https://mobile.yangkeduo.com/goods.html?goods_id={gid}")
-    else:
-        lines.append(f"Где: {p.get('section', '')}")
     return "\n".join(lines)
+
+
+def fmt_deep(p, minq):
+    """Подробный разбор по кнопке «Изучить» — только по-русски."""
+    a = p.get("analysis") or {}
+    d = p.get("detail_info") or {}
+    out = [fmt_product(p, "🔬 Подробный разбор\n"), ""]
+    out.append(review.verdict_text(a, d, p.get("quality") or 0, minq))
+    params = a.get("params") or {}
+    if params:
+        vals = ru.translate(list(params.values()))
+        out.append("")
+        out.append("Состав и характеристики:")
+        for (k, _), v in zip(params.items(), vals):
+            out.append(f"• {k}: {v}")
+    if a.get("total"):
+        out.append(f"\nВсего отзывов: {a['total']:,}".replace(",", " "))
+    if a.get("snippets"):
+        sn = ru.translate(a["snippets"][:3])
+        out.append("Примеры отзывов:")
+        for t in sn:
+            out.append(f"— {t[:160]}")
+    out.append("\nНайти в Pinduoduo: скопируй и вставь в поиск приложения ↓")
+    out.append(p["title"][:30])
+    return "\n".join(out)
 
 
 class Scanner:
@@ -159,11 +188,15 @@ class Scanner:
         # сохраняем последнюю карточку целиком — для настройки разбора (/dumps в Telegram)
         self.save_dump("detail1")
         p["goods_id"] = self.goods_id()
-        for i in range(2):  # блок магазина обычно ниже отзывов
-            self.dev.scroll(ratio=0.5)
+        for i in range(self.cfg.get("detail_screens", 4)):  # характеристики, отзывы, магазин — ниже
+            self.dev.scroll(ratio=0.6)
             all_nodes += self.snapshot()
             self.save_dump(f"detail{i + 2}")
+        all_nodes += self.read_reviews(all_nodes)
         d = quality.extract_detail(all_nodes)
+        all_texts = [n.label for n in all_nodes if n.label]
+        p["analysis"] = review.analyze(all_texts, p["title"])
+        p["detail_info"] = d
         ds = quality.detail_score(d)
         p["quality"] = quality.combined(p["card_score"], ds)
         p["shop"], p["shop_type"] = d["shop"], d["shop_type"]
@@ -182,6 +215,30 @@ class Scanner:
         self.db.upsert_shop(d, ds)
         log.info("карточка «%s»: магазин %s, оценка %s", p["title"][:20], d["shop"] or "?", p["quality"])
         self.recover_to_list(p)
+
+    def read_reviews(self, seen_nodes):
+        """Открыть список отзывов (商品评价 / 查看全部评价), прочитать 2 экрана, вернуться."""
+        nodes = self.snapshot()
+        target = None
+        for key in ("查看全部评价", "全部评价", "商品评价", "条评价"):
+            target = ui.find_text(nodes, key)
+            if target:
+                break
+        if not target:
+            return []
+        self.dev.tap(*target.center)
+        time.sleep(2)
+        got = []
+        try:
+            got += self.snapshot()
+            self.save_dump("reviews1")
+            self.dev.scroll(ratio=0.6)
+            got += self.snapshot()
+            self.save_dump("reviews2")
+        finally:
+            self.dev.back()
+            time.sleep(1)
+        return got
 
     def save_dump(self, name):
         import shutil
@@ -419,6 +476,7 @@ class Monitor:
     def __init__(self, cfg):
         self.cfg = cfg
         self.db = DB(cfg["data_dir"])
+        ru.DB = self.db
         self.tg = Telegram(cfg["tg_token"], cfg["tg_chat_id"])
         self.scanner = Scanner(cfg, self.db, self.tg)
         self.stop_file = os.path.join(cfg["data_dir"], "STOP")
@@ -587,17 +645,17 @@ class Monitor:
             p["section"] = prod["section"]
             sc.process([p], [])
         minq = self.cfg["min_quality"]
-        return fmt_product(p, f"🔬 Подробный разбор: {quality.verdict(p['quality'], minq)}\n")
+        return fmt_deep(p, minq)
 
     def search_report(self, query, zh, unknown, products, top=8, prelim=True):
         minq = self.cfg["min_quality"]
         brand_zh, brand_typed = translate.brand_in(query)
-        head = f"🔎 «{query}» → {zh}"
+        head = f"🔎 «{query}»"
         pool = products
         if brand_zh:
             # только товары этого бренда
             pool = [p for p in products if brand_zh.lower() in (p["title"] + " " + (p.get("brand") or "")).lower()]
-            head += f"\nБренд {brand_typed} = {brand_zh}: оставил только его товары ({len(pool)} из {len(products)})"
+            head += f"\nБренд {brand_typed}: оставил только его товары ({len(pool)} из {len(products)})"
         good = [p for p in pool if (p.get("quality") or 0) >= minq]
         junk = len(pool) - len(good)
 
@@ -616,25 +674,27 @@ class Monitor:
         head += f"\nПросмотрено {len(products)}, мусор отсеян: {junk}"
         if unknown:
             head += f"\nНе перевёл: {' '.join(unknown)}"
+        if brand_zh and not pool:
+            return head + "\n\nТоваров этого бренда в выдаче не нашёл. Попробуй другой запрос.", []
         if not good:
             return head + f"\n\nНичего не прошло фильтр качества ({minq}). Мягче: /quality 40", []
         lines = [head, ""]
+        titles_ru = ru.translate([p["title"] for p in good[:top]])
         for i, p in enumerate(good[:top], 1):
             if prelim:
-                lines.append(f"{i}. {'🏛 ' if official(p) else ''}{p['title'][:60]}\n"
+                lines.append(f"{i}. {'🏛 ' if official(p) else ''}{titles_ru[i - 1][:90]}\n"
                              f"{fmt_price(p['final_price'])} · {p.get('quality')}/100"
                              + (f" · −{p['discount_percent']}% (было {fmt_price(p['original_price'], False)})"
                                 if p.get("discount_percent") else "")
                              + (" · есть купон" if p.get("coupon_price") else "")
-                             + (f"\n{p['sold']}" if p.get("sold") else ""))
+                             + (f"\n{ru.sold_ru(p['sold'])}" if ru.sold_ru(p.get("sold")) else ""))
             else:
                 lines.append(fmt_product(p, f"{i}. {quality.verdict(p['quality'], minq)}\n"))
             lines.append("")
         if brand_zh and not any(official(p) for p in good[:top]):
             lines.append("🏛 Официальный магазин по карточкам не виден. Нажми «Изучить», бот проверит магазин внутри.")
-        lines.append("🏛 = значок официального/фирменного магазина на карточке.")
-        lines.append(COUPON_HOWTO)
-        lines.append("Нажми «🔎 Изучить N»: бот откроет товар, проверит магазин и купоны.")
+        lines.append(COUPON_SHORT)
+        lines.append("Нажми «🔎 Изучить N»: бот откроет товар, прочитает состав и отзывы, проверит магазин и скажет, брать или нет.")
         return "\n".join(lines), good[:top]
 
     def command(self, text):
@@ -645,7 +705,7 @@ class Monitor:
         if text.startswith("cb:inspect:"):
             key = text.split(":", 2)[2]
             threading.Thread(target=lambda: self.tg.send(self.deep_inspect(key)), daemon=True).start()
-            return "🔬 Открываю товар и магазин… ~30–60 сек, телефон не трогай"
+            return "🔬 Открываю товар: состав, отзывы, магазин… ~1–1,5 мин, телефон не трогай"
         if text.startswith("cb:"):
             return None
         if not text.startswith("/"):
@@ -813,10 +873,12 @@ class Monitor:
         return "\n".join(s)
 
 
-COUPON_HOWTO = ("🎟 Как получить скидку: «券后 ¥X» — это цена уже с купоном. Открой товар в Pinduoduo "
-                "(скопируй название и вставь в поиск), под ценой нажми 领券 или 立即领取. "
-                "Купон применится сам при оформлении заказа. «满50减5» — скидка ¥5 при заказе от ¥50, "
-                "«无门槛» — без минимальной суммы. Мои купоны: 个人中心 → 优惠券.")
+COUPON_HOWTO = ("🎟 Как получить цену с купоном:\n"
+                "1. Открой товар в Pinduoduo (название для поиска бот присылает в разборе).\n"
+                "2. Рядом с ценой найди красную кнопку 领券 или 立即领取 (значит «взять купон») и нажми.\n"
+                "3. Оформляй заказ как обычно — купон применится сам, цена станет той, что прислал бот.\n"
+                "Свои купоны: вкладка 个人中心 (личный кабинет) → 优惠券 (купоны).")
+COUPON_SHORT = "🎟 «есть купон» = цена уже с купоном; на странице товара нажми 领券. Подробно: /howto"
 
 HELP = """Панель управления Pinduoduo-ботом
 

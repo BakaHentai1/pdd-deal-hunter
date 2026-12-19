@@ -91,5 +91,23 @@ class TestQuality(unittest.TestCase):
         self.assertGreaterEqual(quality.detail_score(d), 80)
 
 
+class TestReview(unittest.TestCase):
+    def test_analyze_and_verdict(self):
+        from pdd import review
+        t = ["鞋面材质：网布", "穿着舒适(2345)", "开胶(12)", "商品评价(3.5万+)", "鞋子很舒服，质量很好，就是有点偏小建议大一码"]
+        a = review.analyze(t)
+        self.assertEqual(a["params"]["верх обуви"], "网布")
+        self.assertIn("удобные", a["pros"])
+        self.assertIn("отклеивается подошва", a["cons"])
+        self.assertEqual(a["total"], 35000)
+        v = review.verdict_text(a, {"shop_type": "官方旗舰店", "shop": "x"}, 70, 50)
+        self.assertTrue(v.startswith(("✅", "⚠️")))
+
+    def test_ru_promos(self):
+        from pdd import ru
+        self.assertEqual(ru.promo_ru("满20减3"), "−¥3 при заказе от ¥20")
+        self.assertEqual(ru.sold_ru("券后¥232本店已拼23.7万+件"), "продано 237 000 шт.")
+
+
 if __name__ == "__main__":
     unittest.main()
