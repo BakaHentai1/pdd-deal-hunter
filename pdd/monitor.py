@@ -18,6 +18,10 @@ from .telegram import Telegram
 log = logging.getLogger("pdd.monitor")
 
 
+class Cancelled(Exception):
+    """Задачу отменили (пауза) или вышло время."""
+
+
 class NeedUser(Exception):
     """Капча / логин / проверка безопасности — нужна помощь человека."""
 
@@ -92,13 +96,25 @@ def fmt_deep(p, minq):
 
 
 class Scanner:
+    found_so_far = {}
+
     def __init__(self, cfg, db, tg):
         self.cfg, self.db, self.tg = cfg, db, tg
         self.dev = Device(cfg)
         self.details_left = cfg["max_details_per_scan"]
 
     # ---------- навигация ----------
+    cancel = False
+    deadline = None
+
+    def check(self):
+        if self.cancel:
+            raise Cancelled("остановлено паузой")
+        if self.deadline and time.time() > self.deadline:
+            raise Cancelled("вышло время")
+
     def snapshot(self):
+        self.check()
         _, nodes = self.dev.dump()
         g = extract.guard_check(nodes)
         if g:
@@ -177,7 +193,7 @@ class Scanner:
     def inspect(self, p):
         """Открыть товар, прочитать магазин/отзывы/купоны, вернуться назад. Ничего не нажимает кроме карточки."""
         self.dev.tap(*p["tap"])
-        time.sleep(2.5)
+        time.sleep(1.5 if self.dev.fast else 2.5)
         nodes = self.snapshot()
         texts = " ".join(n.label for n in nodes)
         if not any(k in texts for k in ("发起拼单", "单独购买", "进店", "商品评价", "店铺", "拼单")):
@@ -188,11 +204,16 @@ class Scanner:
         # сохраняем последнюю карточку целиком — для настройки разбора (/dumps в Telegram)
         self.save_dump("detail1")
         p["goods_id"] = self.goods_id()
-        for i in range(self.cfg.get("detail_screens", 4)):  # характеристики, отзывы, магазин — ниже
-            self.dev.scroll(ratio=0.6)
-            all_nodes += self.snapshot()
-            self.save_dump(f"detail{i + 2}")
-        all_nodes += self.read_reviews(all_nodes)
+        try:
+            for i in range(self.cfg.get("detail_screens", 3)):  # характеристики, отзывы, магазин — ниже
+                self.dev.scroll(ratio=0.65)
+                all_nodes += self.snapshot()
+                self.save_dump(f"detail{i + 2}")
+            if not self.deadline or self.deadline - time.time() > 25:
+                all_nodes += self.read_reviews(all_nodes)
+        except Cancelled as e:
+            log.info("разбор прерван (%s) — отдаю то, что успел прочитать", e)
+            p["partial"] = str(e)
         d = quality.extract_detail(all_nodes)
         all_texts = [n.label for n in all_nodes if n.label]
         p["analysis"] = review.analyze(all_texts, p["title"])
@@ -227,14 +248,11 @@ class Scanner:
         if not target:
             return []
         self.dev.tap(*target.center)
-        time.sleep(2)
+        time.sleep(1.5)
         got = []
         try:
             got += self.snapshot()
             self.save_dump("reviews1")
-            self.dev.scroll(ratio=0.6)
-            got += self.snapshot()
-            self.save_dump("reviews2")
         finally:
             self.dev.back()
             time.sleep(1)
@@ -259,6 +277,13 @@ class Scanner:
 
     def recover_to_list(self, p):
         """Вернуться из карточки к списку (с обработкой окна «точно уйти?»)."""
+        saved, self.deadline, cancel, self.cancel = self.deadline, None, self.cancel, False
+        try:
+            self._recover_to_list(p)
+        finally:
+            self.deadline, self.cancel = saved, cancel
+
+    def _recover_to_list(self, p):
         for _ in range(3):
             self.dev.back()
             nodes = self.snapshot()
@@ -301,7 +326,7 @@ class Scanner:
                     continue
                 try:
                     products, coupons = self.scan_section(sec)
-                except NeedUser:
+                except (NeedUser, Cancelled):
                     raise
                 except DeviceError as e:
                     log.error("раздел %s: %s", sec["name"], e)
@@ -333,8 +358,8 @@ class Scanner:
             status = "ok" if not errors else "partial"
             self.db.run_finish(rid, status, total_p, total_c, "; ".join(errors))
             return status, total_p, total_c, errors
-        except NeedUser as e:
-            self.db.run_finish(rid, "need_user", total_p, total_c, str(e))
+        except (NeedUser, Cancelled) as e:
+            self.db.run_finish(rid, "need_user" if isinstance(e, NeedUser) else "cancelled", total_p, total_c, str(e))
             raise
         except Exception as e:
             self.db.run_finish(rid, "error", total_p, total_c, str(e))
@@ -345,22 +370,23 @@ class Scanner:
             except Exception:
                 log.exception("не удалось вернуть анимации")
 
-    def search(self, keyword, pages=2, inspect=True, depth=None):
+    def search(self, keyword, pages=2, inspect=True, depth=None, sort=True):
         """Поиск товара в приложении через ссылку pinduoduo://.
         depth — сколько товаров собрать (листает выдачу, пока не наберёт или выдача не кончится)."""
         self.dev.ensure_app()
         q = urllib.parse.quote(keyword)
         self.dev.sh(f"am start -a android.intent.action.VIEW -p {self.cfg['package']} "
                     f"-d 'pinduoduo://com.xunmeng.pinduoduo/search_result.html?search_key={q}'")
-        time.sleep(3)
+        time.sleep(2.5)
         nodes = self.snapshot()
-        if self.cfg.get("search_sort_sales", True):
+        if sort and self.cfg.get("search_sort_sales", True):
             tab = ui.find_text(nodes, "销量", exact=True)
             if tab:  # сортировка по продажам — сверху самые продаваемые
                 self.dev.tap(*tab.center)
                 time.sleep(1.5)
                 nodes = self.snapshot()
         found, stale, screens = {}, 0, 0
+        self.found_so_far = found
         max_screens = (depth // 2 + 5) if depth else pages
         while True:
             page_products = extract.extract_products(nodes, f"Поиск: {keyword}")
@@ -508,7 +534,11 @@ class Monitor:
 
     # ---------- цикл ----------
     def scan(self, only=None):
+        if self.paused:
+            return "⏸ Бот на паузе — нажми ▶️ Вкл"
+        self.scanner.cancel = False
         with self.lock:
+            self.scanner.cancel = False
             try:
                 st, np_, nc, errs = self.scanner.run_once(only)
                 self.fail_streak = 0
@@ -519,6 +549,8 @@ class Monitor:
                 self.set_paused(True, str(e))
                 self.tg.send(f"⛔ Нужна твоя помощь: {e}\nОткрой телефон, реши вопрос вручную, потом пришли /resume")
                 return f"пауза: {e}"
+            except Cancelled as e:
+                return f"обход прерван: {e}"
             except Exception as e:
                 self.fail_streak += 1
                 log.exception("обход упал")
@@ -543,6 +575,7 @@ class Monitor:
             self.db.set("next_run", due)
         log.info("следующий обход в %s", datetime.fromtimestamp(due).strftime("%H:%M"))
         if self.tg.enabled:
+            self.tg.skip_backlog()
             threading.Thread(target=self.bot_loop, daemon=True).start()
             nr = self.db.get("next_run")
             when = f" Следующий обход в {datetime.fromtimestamp(nr):%H:%M}." if nr and nr > time.time() else ""
@@ -603,6 +636,9 @@ class Monitor:
         return f"\n⏳ Перед тобой в очереди: {n}" if n else ""
 
     def run_queued(self, fn, chat):
+        if self.paused:
+            self.tg.send("⏸ Бот на паузе. Нажми ▶️ Вкл и повтори запрос.", chat)
+            return
         with self._qlock:
             self._queue += 1
         try:
@@ -622,6 +658,9 @@ class Monitor:
         with self.lock:
             sc = self.scanner
             sc.dev.fast = True
+            sc.cancel = False
+            sc.deadline = time.time() + self.cfg.get("search_timeout", 150)
+            products = []
             try:
                 sc.preflight()
                 # поверхностный отбор по выдаче: продажи, бренд/旗舰店, значки, цена. Карточки не открываем.
@@ -631,7 +670,15 @@ class Monitor:
             except NeedUser as e:
                 self.set_paused(True, str(e))
                 return f"⛔ Нужна твоя помощь: {e}. Реши на телефоне и нажми ▶️ Вкл"
+            except Cancelled as e:
+                if not sc.found_so_far:
+                    return f"⏹ Поиск прерван: {e}"
+                products = list(sc.found_so_far.values())
+                self.tg.send(f"⏱ Поиск прерван ({e}), показываю что успел найти", chat)
+            except DeviceError as e:
+                return f"⚠️ Телефон не ответил: {e}"
             finally:
+                sc.deadline = None
                 sc.dev.fast = False
                 try:
                     sc.dev.anim_restore()
@@ -655,14 +702,21 @@ class Monitor:
             sc = self.scanner
             sc.dev.fast = True
             sc.details_left = 1
+            sc.cancel = False
+            sc.deadline = time.time() + self.cfg.get("inspect_timeout", 90)
             try:
                 sc.preflight()
-                sc.search(prod["title"][:30], pages=1, inspect=False)
-                found = sc.inspect_keys({key}, screens=3, direction="down")
+                sc.search(prod["title"][:30], pages=1, inspect=False, sort=False)
+                found = sc.inspect_keys({key}, screens=2, direction="down")
             except NeedUser as e:
                 self.set_paused(True, str(e))
                 return f"⛔ Нужна твоя помощь: {e}"
+            except Cancelled as e:
+                return f"⏹ Разбор прерван: {e}. Товар не успел открыться."
+            except DeviceError as e:
+                return f"⚠️ Телефон не ответил: {e}"
             finally:
+                sc.deadline = None
                 sc.dev.fast = False
                 try:
                     sc.dev.anim_restore()
@@ -674,7 +728,10 @@ class Monitor:
             p["section"] = prod["section"]
             sc.process([p], [])
         minq = self.cfg["min_quality"]
-        return fmt_deep(p, minq)
+        res = fmt_deep(p, minq)
+        if p.get("partial"):
+            res = f"⏱ Частичный разбор ({p['partial']}): успел прочитать не всё.\n" + res
+        return res
 
     def search_report(self, query, zh, unknown, products, top=8, prelim=True):
         minq = self.cfg["min_quality"]
@@ -776,7 +833,8 @@ class Monitor:
                 self.wake.set()
             threading.Thread(target=manual, daemon=True).start()
             return "🔍 Запускаю обход…"
-        if cmd in ("/pause", "/off"):
+        if cmd in ("/pause", "/off", "/cancel"):
+            self.scanner.cancel = True  # прервать текущий поиск/разбор/обход
             self.set_paused(True, "вручную")
             return "⏸ Пауза"
         if cmd in ("/resume", "/on"):
@@ -787,6 +845,14 @@ class Monitor:
             open(self.stop_file, "w").close()
             self.wake.set()
             return "Выключаю программу. Снова запустить: ./start.sh в Termux. (Просто паузу даёт /off)"
+        if cmd == "/log":
+            path = os.path.join(self.cfg["data_dir"], "pdd.log")
+            try:
+                with open(path, encoding="utf-8") as f:
+                    tail = f.readlines()[-30:]
+            except OSError:
+                return "Лога пока нет"
+            return "".join(tail)[-3800:]
         if cmd == "/dumps":
             import glob
             files = sorted(glob.glob(os.path.join(self.cfg["data_dir"], "pdd_*.xml")))
@@ -946,6 +1012,7 @@ HELP = """Панель управления Pinduoduo-ботом
 /quality [N] — порог отсева мусора (0–100)
 /history слово — история цен
 /depth N — сколько товаров просматривать при поиске (по умолчанию 60)
+/log — последние строки журнала (если что-то зависло)
 /dumps — прислать снимки экранов товара (для настройки)
 /interval N — обход раз в N минут (мин. 10)
 /allow ID, /deny ID, /users — доступ для других людей

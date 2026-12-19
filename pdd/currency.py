@@ -28,6 +28,7 @@ def kzt_per_cny(db=None, max_age=86400):
         return v
     except Exception as e:
         log.warning("курс не получен (%s), беру запасной", e)
+        _rate.update(v=_rate["v"] or FALLBACK_KZT_PER_CNY, ts=now - max_age + 3600)  # повтор через час
         if db is not None and db.get("kzt_rate"):
             return db.get("kzt_rate")["v"]
         return _rate["v"] or FALLBACK_KZT_PER_CNY

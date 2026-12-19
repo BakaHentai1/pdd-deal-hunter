@@ -120,19 +120,20 @@ def main():
             print("\n=== Купоны ===")
             print(m.command("/coupons"))
         else:
+            import fcntl
+            lockf = open(os.path.join(cfg["data_dir"], "run.lock"), "w")
+            try:
+                fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                print("Мониторинг уже запущен. Перезапуск: ./start.sh")
+                return
             lock = os.path.join(cfg["data_dir"], "run.pid")
-            if os.path.exists(lock):
-                try:
-                    os.kill(int(open(lock).read()), 0)
-                    print("Мониторинг уже запущен. Остановить: python main.py stop")
-                    return
-                except (OSError, ValueError):
-                    pass
             open(lock, "w").write(str(os.getpid()))
             try:
                 m.loop()
             finally:
-                os.remove(lock)
+                if os.path.exists(lock):
+                    os.remove(lock)
     elif cmd in ("deals", "coupons"):
         from pdd.monitor import Monitor
         print(Monitor(cfg).command("/" + cmd))

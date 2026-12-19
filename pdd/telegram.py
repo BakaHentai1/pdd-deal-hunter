@@ -72,6 +72,16 @@ class Telegram:
             log.error("sendDocument: %s", e)
             return False
 
+    def skip_backlog(self):
+        """Пропустить старые нажатия/сообщения, накопившиеся пока бот был выключен."""
+        try:
+            res = self._call("getUpdates", {"offset": -1, "timeout": 0}, timeout=15)
+            if res.get("result"):
+                self.offset = res["result"][-1]["update_id"] + 1
+                self._call("getUpdates", {"offset": self.offset, "timeout": 0}, timeout=15)
+        except Exception as e:
+            log.debug("skip_backlog: %s", e)
+
     def updates(self, timeout=25):
         params = {"timeout": timeout}
         if self.offset:

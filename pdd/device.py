@@ -38,7 +38,7 @@ class Device:
         self._size = None
 
     # ---------- низкий уровень ----------
-    def sh(self, cmd, timeout=60):
+    def sh(self, cmd, timeout=25):
         """Выполнить shell-команду на телефоне через rish. Возвращает stdout."""
         if not os.path.exists(self.rish):
             raise DeviceError(f"rish не найден: {self.rish}")
@@ -192,7 +192,7 @@ class Device:
         self._anim_saved = None
         log.info("анимации восстановлены")
 
-    def dump(self, retries=3):
+    def dump(self, retries=2):
         """Снять иерархию UI. Возвращает (xml_text, nodes)."""
         path = self.cfg["dump_path"]
         last = ""
@@ -200,7 +200,7 @@ class Device:
             if i == 1 and self.cfg.get("auto_disable_animations", True):
                 self.anim_off()
             flag = " --compressed" if i == 2 else ""
-            last = self.sh(f"rm -f {path}; uiautomator dump{flag} {path}", timeout=40)
+            last = self.sh(f"rm -f {path}; uiautomator dump{flag} {path}", timeout=20)
             try:
                 with open(path, encoding="utf-8") as f:
                     xml = f.read()
@@ -210,7 +210,7 @@ class Device:
                 pass
             except PermissionError:
                 raise DeviceError("Termux не может читать /sdcard — выполни termux-setup-storage")
-            time.sleep(1.5 + i)
+            time.sleep(1)
         raise DeviceError("экран не читается (идёт анимация/таймер?): " + (last.strip()[-200:] or "пустой ответ"))
 
     def tap_text(self, text, nodes=None, exact=False):
