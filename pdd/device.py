@@ -89,8 +89,11 @@ class Device:
             time.sleep(1)
 
     def foreground(self):
-        out = self.sh("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")
+        out = self.sh("dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity|ResumedActivity:'")
         m = re.search(r"([a-zA-Z0-9_.]+)/[a-zA-Z0-9_.$]+", out)
+        if not m:
+            out = self.sh("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")
+            m = re.search(r"([a-zA-Z0-9_.]+)/[a-zA-Z0-9_.$]+", out)
         return m.group(1) if m else ""
 
     def health(self):

@@ -42,10 +42,12 @@ class Node:
         """Все непустые подписи поддерева в порядке обхода (сверху вниз, слева направо)."""
         out = []
         for n in self.walk():
-            if n.text:
-                out.append(n.text)
-            elif n.desc:
-                out.append(n.desc)
+            lab = n.text or n.desc
+            # PDD кладёт полное название в content-desc, а в text — обрезанное
+            if n.text and n.desc and len(n.desc) > len(n.text) and n.desc.startswith(n.text[:4]):
+                lab = n.desc
+            if lab and (not out or out[-1] != lab):
+                out.append(lab)
         return out
 
     def __repr__(self):

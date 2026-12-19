@@ -71,6 +71,16 @@ def main():
         print("   На экране:", dev.foreground())
         print("4) Читаю экран…")
         nodes = show_screen(dev)
+        total = {}
+        for i in range(2):
+            print(f"\n5.{i + 1}) Прокручиваю ленту…")
+            dev.scroll()
+            _, more = dev.dump()
+            for p in extract.extract_products(more):
+                total[p["key"]] = p
+        print(f"После прокрутки ещё товаров: {len(total)}")
+        for p in list(total.values())[:15]:
+            print(f"  ¥{p['final_price']:<8} {p['title'][:30]}  {','.join(p['promos'][:3])}")
         print("\nРазделы/кнопки:")
         labels = [lab for lab, _ in ui.clickable_labels(nodes) if len(lab) <= 12][:30]
         print("  " + "  ·  ".join(labels))

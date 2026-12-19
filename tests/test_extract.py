@@ -55,5 +55,15 @@ class TestSafety(unittest.TestCase):
             d.tap_text("立即购买", nodes=[])
 
 
+@unittest.skipUnless(os.path.exists(os.path.join(FIX, "real_home.xml")), "нет реального дампа (не храним в репо)")
+class TestRealDump(unittest.TestCase):
+    def test_real_home(self):
+        ps = extract.extract_products(load("real_home.xml"))
+        titles = [p["title"] for p in ps]
+        self.assertEqual(len(ps), 2, titles)
+        self.assertTrue(any(t.startswith("2024户外春秋新款美式休闲亨利") for t in titles), titles)
+        self.assertEqual(sorted(p["final_price"] for p in ps), [10.91, 32.83])
+
+
 if __name__ == "__main__":
     unittest.main()
