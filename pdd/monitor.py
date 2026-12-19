@@ -264,21 +264,35 @@ class Monitor:
     def loop(self):
         if os.path.exists(self.stop_file):
             os.remove(self.stop_file)
+        # При перезапуске НЕ обходим сразу: ждём запланированное время (или /scan в Telegram)
+        due = self.db.get("next_run")
+        if not due or due < time.time():
+            due = time.time() + self.next_delay()
+            self.db.set("next_run", due)
+        log.info("следующий обход в %s", datetime.fromtimestamp(due).strftime("%H:%M"))
         if self.tg.enabled:
             threading.Thread(target=self.bot_loop, daemon=True).start()
-            self.tg.send("▶️ Мониторинг Pinduoduo запущен. /help — команды")
+            nr = self.db.get("next_run")
+            when = f" Следующий обход в {datetime.fromtimestamp(nr):%H:%M}." if nr and nr > time.time() else ""
+            self.tg.send("▶️ Мониторинг Pinduoduo запущен." + when + " /scan — обойти сейчас, /help — команды")
         while not self.stopped():
+            while time.time() < due and not self.stopped():
+                self.wake.wait(timeout=10)
+                if self.wake.is_set():
+                    self.wake.clear()
+                    due = self.db.get("next_run", due)  # могли поменять интервал
+            if self.stopped():
+                break
             if self.paused:
                 log.info("на паузе: %s", self.db.get("pause_reason"))
-            elif self.in_quiet_hours():
+                due = time.time() + 300
+                continue
+            if self.in_quiet_hours():
                 log.info("тихие часы — пропуск")
             else:
                 log.info(self.scan())
-            self.db.set("next_run", time.time() + (d := self.next_delay()))
-            end = time.time() + (d if not self.paused else 300)
-            while time.time() < end and not self.stopped() and not self.wake.is_set():
-                self.wake.wait(timeout=10)
-            self.wake.clear()
+            due = time.time() + self.next_delay()
+            self.db.set("next_run", due)
         self.tg.send("⏹ Мониторинг остановлен")
 
     # ---------- Telegram-панель ----------
@@ -305,7 +319,11 @@ class Monitor:
         if cmd == "/status":
             return self.status_text()
         if cmd == "/scan":
-            threading.Thread(target=lambda: self.tg.send(self.scan(args[0] if args else None)), daemon=True).start()
+            def manual():
+                self.tg.send(self.scan(args[0] if args else None))
+                self.db.set("next_run", time.time() + self.next_delay())
+                self.wake.set()
+            threading.Thread(target=manual, daemon=True).start()
             return "🔍 Запускаю обход…"
         if cmd == "/pause":
             self.set_paused(True, "вручную")
@@ -322,6 +340,8 @@ class Monitor:
             if not args:
                 return f"Интервал: {self.db.get('interval_minutes', self.cfg['interval_minutes'])} мин"
             self.db.set("interval_minutes", max(10, int(args[0])))
+            self.db.set("next_run", time.time() + max(10, int(args[0])) * 60)
+            self.wake.set()
             return f"Интервал: {max(10, int(args[0]))} мин"
         if cmd == "/deals":
             rows = self.db.best_deals()
