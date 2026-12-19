@@ -482,6 +482,8 @@ class Monitor:
         self.stop_file = os.path.join(cfg["data_dir"], "STOP")
         self.wake = threading.Event()
         self.lock = threading.Lock()
+        self._qlock = threading.Lock()
+        self._queue = 0
         self.fail_streak = 0
 
     # ---------- состояние ----------
@@ -575,16 +577,43 @@ class Monitor:
                     # первый, кто написал /start, становится владельцем
                     self.tg.chat_id = chat
                     config_mod.save_value("tg_chat_id", chat)
-                if chat != self.tg.chat_id:
+                owner = chat == self.tg.chat_id
+                if not owner and chat not in self.guests():
+                    name = self.tg.names.get(chat, "")
+                    self.tg.send(f"🔒 Это личный бот. Твой ID: {chat}. Попроси владельца дать доступ.", chat)
+                    if self.db.should_notify(f"askaccess:{chat}", 0):
+                        self.tg.send(f"👤 {name or 'Кто-то'} (ID {chat}) хочет пользоваться ботом.\n"
+                                     f"Разрешить: /allow {chat}")
                     continue
                 try:
-                    reply = self.command(text)
+                    reply = self.command(text, chat=chat, owner=owner)
                     if reply:
                         self.tg.send(reply, chat)
                 except Exception as e:
                     self.tg.send(f"ошибка: {e}", chat)
 
-    def product_search(self, query, top=6):
+    # ---------- доступ для других людей ----------
+    def guests(self):
+        return {str(g) for g in self.db.get("guests", [])}
+
+    def queue_note(self):
+        """Телефон один: запросы выполняются по очереди."""
+        with self._qlock:
+            n = self._queue
+        return f"\n⏳ Перед тобой в очереди: {n}" if n else ""
+
+    def run_queued(self, fn, chat):
+        with self._qlock:
+            self._queue += 1
+        try:
+            res = fn()
+        finally:
+            with self._qlock:
+                self._queue -= 1
+        if res:
+            self.tg.send(res, chat)
+
+    def product_search(self, query, top=6, chat=None):
         """«хочу кроссовки» → поиск в Pinduoduo → фильтр качества → топ предложений."""
         zh, unknown = translate.to_chinese(query, self.cfg.get("dictionary"))
         if not zh:
@@ -613,7 +642,7 @@ class Monitor:
         text, shown = self.search_report(query, zh, unknown, products, top=self.cfg.get("search_top", 8))
         if shown and self.tg.enabled:
             btns = [{"text": f"🔎 Изучить {i}", "callback_data": f"inspect:{p['key']}"} for i, p in enumerate(shown, 1)]
-            self.tg.send(text, markup={"inline_keyboard": [btns[i:i + 4] for i in range(0, len(btns), 4)]})
+            self.tg.send(text, chat, markup={"inline_keyboard": [btns[i:i + 4] for i in range(0, len(btns), 4)]})
             return None
         return text
 
@@ -697,29 +726,45 @@ class Monitor:
         lines.append("Нажми «🔎 Изучить N»: бот откроет товар, прочитает состав и отзывы, проверит магазин и скажет, брать или нет.")
         return "\n".join(lines), good[:top]
 
-    def command(self, text):
+    def command(self, text, chat=None, owner=True):
         text = BUTTONS.get(text.strip(), text)
         parts = text.split()
         if not parts:
             return HELP
         if text.startswith("cb:inspect:"):
             key = text.split(":", 2)[2]
-            threading.Thread(target=lambda: self.tg.send(self.deep_inspect(key)), daemon=True).start()
-            return "🔬 Открываю товар: состав, отзывы, магазин… ~1–1,5 мин, телефон не трогай"
+            note = self.queue_note()
+            threading.Thread(target=self.run_queued, args=(lambda: self.deep_inspect(key), chat), daemon=True).start()
+            return "🔬 Открываю товар: состав, отзывы, магазин… ~1–1,5 мин" + note
         if text.startswith("cb:"):
             return None
         if not text.startswith("/"):
             # свободный текст = поиск товара
-            def run_search():
-                res = self.product_search(text)
-                if res:
-                    self.tg.send(res)
-            threading.Thread(target=run_search, daemon=True).start()
+            note = self.queue_note()
+            threading.Thread(target=self.run_queued, args=(lambda: self.product_search(text, chat=chat), chat),
+                             daemon=True).start()
             zh, _ = translate.to_chinese(text, self.cfg.get("dictionary"))
             d = self.db.get("depth", self.cfg["search_depth"])
-            return f"🔎 Ищу «{zh or text}», просмотрю ~{d} товаров по продажам… ответ через ~1 мин. Телефон не трогай"
+            return f"🔎 Ищу, просмотрю ~{d} товаров по продажам… ответ через ~1 мин" + note
         cmd = parts[0].lower().split("@")[0]
         args = parts[1:]
+        if not owner and cmd not in GUEST_COMMANDS:
+            return "Эта команда только для владельца. Тебе доступно: поиск текстом, «Изучить», /deals, /coupons, /howto, /help"
+        if cmd == "/allow":
+            if not args:
+                return "Как: /allow ID (ID пользователь видит, когда пишет боту)"
+            g = sorted(self.guests() | {args[0]})
+            self.db.set("guests", g)
+            self.tg.send("✅ Владелец дал тебе доступ. Напиши, что ищешь, например «кроссовки Camel». /help — что умею", args[0])
+            return f"Доступ выдан: {args[0]}. Сейчас доступ у: {', '.join(g)}"
+        if cmd == "/deny":
+            g = sorted(self.guests() - {args[0]}) if args else sorted(self.guests())
+            self.db.set("guests", g)
+            return f"Доступ закрыт. Остались: {', '.join(g) or 'никого'}"
+        if cmd == "/users":
+            g = sorted(self.guests())
+            return "Доступ есть у:\n" + "\n".join(f"• {x} {self.tg.names.get(x, '')}" for x in g) if g else \
+                "Кроме тебя — ни у кого. Дать доступ: /allow ID"
         if cmd in ("/start", "/help"):
             return HELP
         if cmd == "/status":
@@ -762,7 +807,7 @@ class Monitor:
         if cmd == "/search":
             if not args:
                 return "Напиши что ищешь: /search кроссовки мужские, или просто «хочу куртку»"
-            return self.command(" ".join(args))
+            return self.command(" ".join(args), chat=chat, owner=owner)
         if cmd == "/brand":
             if not args:
                 rows = self.db.brands()
@@ -903,9 +948,13 @@ HELP = """Панель управления Pinduoduo-ботом
 /depth N — сколько товаров просматривать при поиске (по умолчанию 60)
 /dumps — прислать снимки экранов товара (для настройки)
 /interval N — обход раз в N минут (мин. 10)
+/allow ID, /deny ID, /users — доступ для других людей
 /shutdown — выключить программу
 
 Бот ничего не покупает и не оплачивает."""
+
+GUEST_COMMANDS = {"/start", "/help", "/deals", "/coupons", "/howto", "/coupon", "/kupon", "/search", "/find",
+                  "/history", "/brand", "/shops"}
 
 KEYBOARD = [["📊 Статус", "🔍 Обойти сейчас"], ["🔥 Скидки", "🎟 Купоны"],
             ["👀 Наблюдение", "🏷 Бренды"], ["🏪 Магазины", "⚙️ Фильтр"], ["▶️ Вкл", "⏸ Пауза"], ["❓ Помощь"]]

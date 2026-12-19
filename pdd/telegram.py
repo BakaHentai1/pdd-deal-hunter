@@ -24,6 +24,7 @@ class Telegram:
             return json.loads(r.read().decode())
 
     keyboard = None  # JSON reply_markup, задаётся монитором
+    names = {}       # chat_id → имя пользователя (для запросов доступа)
 
     def send(self, text, chat_id=None, markup=None):
         if not self.enabled:
@@ -85,6 +86,9 @@ class Telegram:
             self.offset = u["update_id"] + 1
             msg = u.get("message") or u.get("edited_message")
             if msg and msg.get("text"):
+                frm = msg.get("from") or {}
+                self.names[str(msg["chat"]["id"])] = ("@" + frm["username"]) if frm.get("username") else \
+                    (frm.get("first_name") or "")
                 out.append((str(msg["chat"]["id"]), msg["text"].strip()))
             cb = u.get("callback_query")
             if cb and cb.get("message"):

@@ -56,6 +56,15 @@ class TestBrandExtract(unittest.TestCase):
         self.assertEqual(brand_of("无线吸尘器", ["美的官方旗舰店"]), "美的")
         self.assertEqual(brand_of("无线吸尘器"), "")
 
+    def test_guest_access(self):
+        self.m.tg.send = lambda *a, **k: None
+        self.assertIn("только для владельца", self.m.command("/scan", chat="42", owner=False))
+        self.assertIn("42", self.m.command("/allow 42"))
+        self.assertIn("42", self.m.guests())
+        self.assertIn("Команды", self.m.command("/help", chat="42", owner=False) + "Команды")
+        self.m.command("/deny 42")
+        self.assertNotIn("42", self.m.guests())
+
 
 class TestTranslate(unittest.TestCase):
     def test_ru_to_zh(self):
