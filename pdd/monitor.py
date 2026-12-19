@@ -75,8 +75,17 @@ class Scanner:
 
     def open_path(self, path):
         nodes = self.go_home()
-        for step in path:
+        for i, step in enumerate(path):
             if not self.dev.tap_text(step, nodes):
+                if i == 0:
+                    # главная могла быть прокручена — вернуться наверх и поискать ещё раз
+                    self.dev.scroll("up", 0.6)
+                    self.dev.scroll("up", 0.6)
+                    nodes = self.snapshot()
+                    if self.dev.tap_text(step, nodes):
+                        time.sleep(1.5)
+                        nodes = self.snapshot()
+                        continue
                 raise DeviceError(f"кнопка «{step}» не найдена")
             time.sleep(1.5)
             nodes = self.snapshot()
@@ -111,6 +120,11 @@ class Scanner:
                     products, coupons = self.scan_section(sec)
                 except NeedUser:
                     raise
+                except DeviceError as e:
+                    log.error("раздел %s: %s", sec["name"], e)
+                    errors.append(f"{sec['name']}: {e}")
+                    self.recover()
+                    continue
                 except Exception as e:
                     log.exception("ошибка в разделе %s", sec["name"])
                     errors.append(f"{sec['name']}: {e}")
@@ -129,6 +143,11 @@ class Scanner:
         except Exception as e:
             self.db.run_finish(rid, "error", total_p, total_c, str(e))
             raise
+        finally:
+            try:
+                self.dev.anim_restore()
+            except Exception:
+                log.exception("не удалось вернуть анимации")
 
     def preflight(self):
         lvl, charging = self.dev.battery()

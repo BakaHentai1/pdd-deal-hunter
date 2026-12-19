@@ -162,13 +162,37 @@ class Device:
         self.sh(f"screencap -p {self.cfg['shot_path']}")
         return self.cfg["shot_path"]
 
+    ANIM_KEYS = ("window_animation_scale", "transition_animation_scale", "animator_duration_scale")
+
+    def anim_off(self):
+        """Выключить анимации Android (мешают uiautomator «дождаться тишины»). Вернуть прежние значения."""
+        if getattr(self, "_anim_saved", None) is not None:
+            return
+        out = self.sh("; ".join(f"settings get global {k}" for k in self.ANIM_KEYS))
+        vals = [v.strip() for v in out.splitlines() if re.match(r"^\s*(null|[\d.]+)\s*$", v)]
+        self._anim_saved = vals[-3:] if len(vals) >= 3 else ["1", "1", "1"]
+        self.sh("; ".join(f"settings put global {k} 0" for k in self.ANIM_KEYS))
+        log.info("анимации выключены (было %s)", self._anim_saved)
+
+    def anim_restore(self):
+        saved = getattr(self, "_anim_saved", None)
+        if saved is None:
+            return
+        cmds = [f"settings put global {k} {v if v != 'null' else 1}" for k, v in zip(self.ANIM_KEYS, saved)]
+        self.sh("; ".join(cmds))
+        self._anim_saved = None
+        log.info("анимации восстановлены")
+
     def dump(self, retries=3):
         """Снять иерархию UI. Возвращает (xml_text, nodes)."""
         path = self.cfg["dump_path"]
         last = ""
         for i in range(retries):
             self.sh(f"rm -f {path}")
-            last = self.sh(f"uiautomator dump {path}", timeout=40)
+            if i == 1 and self.cfg.get("auto_disable_animations", True):
+                self.anim_off()
+            flag = " --compressed" if i == 2 else ""
+            last = self.sh(f"uiautomator dump{flag} {path}", timeout=40)
             try:
                 with open(path, encoding="utf-8") as f:
                     xml = f.read()
@@ -179,7 +203,7 @@ class Device:
             except PermissionError:
                 raise DeviceError("Termux не может читать /sdcard — выполни termux-setup-storage")
             time.sleep(1.5 + i)
-        raise DeviceError("uiautomator dump не удался: " + last.strip()[-200:])
+        raise DeviceError("экран не читается (идёт анимация/таймер?): " + (last.strip()[-200:] or "пустой ответ"))
 
     def tap_text(self, text, nodes=None, exact=False):
         """Нажать на элемент с текстом. Отказывается нажимать запрещённые кнопки."""

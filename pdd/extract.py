@@ -80,12 +80,23 @@ def _prices(texts):
     return res
 
 
+# Значки на карточках, которые не являются названием товара
+BADGES = {"先用后付", "政府补贴", "百亿补贴", "极速退款", "退货包运费", "官方补贴", "品牌特卖", "限时秒杀",
+          "9块9特卖", "新人专享", "今日特价", "官方旗舰店", "品牌旗舰店", "国家补贴", "以旧换新", "假一赔十"}
+JUNK = re.compile(r"^\s*\d+x\d+(%3[EeCc]|>)?\s*|%3[EeCc]")
+
+
+def clean(t):
+    return JUNK.sub("", t).strip()
+
+
 def _title(texts):
     best = ""
     for t in texts:
-        if PRICE_IN_TEXT.search(t) or SOLD_RE.search(t) or t in PRICE_LABELS:
+        t = clean(t)
+        if PRICE_IN_TEXT.search(t) or SOLD_RE.search(t) or t in PRICE_LABELS or t in BADGES:
             continue
-        if len(CJK.findall(t)) < 4:
+        if len(CJK.findall(t)) < 6:
             continue
         if PROMO_RE.fullmatch(t):
             continue
@@ -171,13 +182,16 @@ def extract_coupons(nodes, section=""):
         # берём самый крупный блок, который ещё описывает ровно один купон
         if not single_coupon(n) or single_coupon(n.parent):
             continue
-        t = n.texts()
-        joined = " ".join(t)
+        t = [clean(x) for x in n.texts()]
+        joined = " ".join(x for x in t if x)
         amount = None
-        m = re.search(r"减" + _NUM, joined) or re.search(r"[¥￥]\s*" + _NUM, joined) \
-            or re.search(_NUM + r"元", joined)
+        joined_a = re.sub(r"券后价?\s*[¥￥]?\s*\d+(?:\.\d+)?", "", joined)
+        m = re.search(r"减" + _NUM, joined_a) or re.search(r"[¥￥]\s*" + _NUM, joined_a) \
+            or re.search(_NUM + r"元", joined_a)
         if m:
             amount = float(m.group(1))
+        if amount is None:  # заголовки/вкладки экрана купонов, не сам купон
+            continue
         thr = re.search(r"满" + _NUM, joined)
         threshold = 0.0 if "无门槛" in joined else (float(thr.group(1)) if thr else None)
         valid = VALID_RE.search(joined)
