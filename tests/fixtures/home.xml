@@ -1,0 +1,34 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+<node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.xunmeng.pinduoduo" content-desc="" clickable="false" bounds="[0,0][1080,2340]">
+  <node text="搜索" class="android.widget.TextView" content-desc="" clickable="true" bounds="[100,120][980,200]" />
+  <node text="" class="android.widget.LinearLayout" content-desc="" clickable="false" bounds="[0,220][1080,300]">
+    <node text="推荐" clickable="true" content-desc="" bounds="[0,220][150,300]" />
+    <node text="百货" clickable="true" content-desc="" bounds="[150,220][300,300]" />
+  </node>
+  <node text="" clickable="false" content-desc="" bounds="[0,320][1080,520]">
+    <node text="" clickable="true" content-desc="" bounds="[0,320][270,520]"><node text="限时秒杀" clickable="false" content-desc="" bounds="[20,450][250,500]" /></node>
+    <node text="" clickable="true" content-desc="" bounds="[270,320][540,520]"><node text="9块9特卖" clickable="false" content-desc="" bounds="[290,450][520,500]" /></node>
+  </node>
+  <node text="" clickable="true" content-desc="" bounds="[0,600][540,1400]">
+    <node text="" class="android.widget.ImageView" clickable="false" content-desc="" bounds="[0,600][540,1100]" />
+    <node text="便携钢针锭子杆专用工具" clickable="false" content-desc="" bounds="[10,1110][530,1160]" />
+    <node text="先用后付" clickable="false" content-desc="" bounds="[10,1170][200,1210]" />
+    <node text="券后" clickable="false" content-desc="" bounds="[10,1220][80,1270]" />
+    <node text="¥" clickable="false" content-desc="" bounds="[80,1220][110,1270]" />
+    <node text="6.01" clickable="false" content-desc="" bounds="[110,1220][200,1270]" />
+    <node text="全店好评2115条" clickable="false" content-desc="" bounds="[210,1220][530,1270]" />
+  </node>
+  <node text="" clickable="true" content-desc="" bounds="[540,600][1080,1400]">
+    <node text="冬季加绒加厚劳保手套" clickable="false" content-desc="" bounds="[550,1110][1070,1160]" />
+    <node text="满20减3" clickable="false" content-desc="" bounds="[550,1170][700,1210]" />
+    <node text="券后" clickable="false" content-desc="" bounds="[550,1220][620,1270]" />
+    <node text="¥" clickable="false" content-desc="" bounds="[620,1220][650,1270]" />
+    <node text="24.51" clickable="false" content-desc="" bounds="[650,1220][750,1270]" />
+    <node text="¥39.9" clickable="false" content-desc="" bounds="[760,1220][850,1270]" />
+    <node text="本店已拼2.1万件" clickable="false" content-desc="" bounds="[860,1220][1070,1270]" />
+  </node>
+  <node text="首页" clickable="true" content-desc="" bounds="[0,2200][216,2340]" />
+  <node text="个人中心" clickable="true" content-desc="" bounds="[864,2200][1080,2340]" />
+</node>
+</hierarchy>
