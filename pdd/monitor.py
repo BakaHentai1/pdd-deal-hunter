@@ -35,7 +35,7 @@ def fmt_product(p, head=""):
         pr += f"  (было {fmt_price(p['original_price'])}, −{p.get('discount_percent', 0)}%)"
     lines.append(pr)
     if p.get("coupon_price"):
-        lines.append(f"Цена после купона (券后): {fmt_price(p['coupon_price'])}")
+        lines.append(f"Цена после купона (券后): {fmt_price(p['coupon_price'])} — нажми 领券 на странице товара")
     if p.get("promos"):
         lines.append("Условия: " + ", ".join(p["promos"]))
     if p.get("brand"):
@@ -591,14 +591,29 @@ class Monitor:
 
     def search_report(self, query, zh, unknown, products, top=8, prelim=True):
         minq = self.cfg["min_quality"]
-        good = [p for p in products if (p.get("quality") or 0) >= minq]
-        junk = len(products) - len(good)
+        brand_zh, brand_typed = translate.brand_in(query)
+        head = f"🔎 «{query}» → {zh}"
+        pool = products
+        if brand_zh:
+            # только товары этого бренда
+            pool = [p for p in products if brand_zh.lower() in (p["title"] + " " + (p.get("brand") or "")).lower()]
+            head += f"\nБренд {brand_typed} = {brand_zh}: оставил только его товары ({len(pool)} из {len(products)})"
+        good = [p for p in pool if (p.get("quality") or 0) >= minq]
+        junk = len(pool) - len(good)
 
-        def rank(p):  # качество важнее, затем выгода и цена
-            return (p.get("quality") or 0) + 1.2 * (p.get("discount_percent") or 0) \
-                + (8 if p.get("coupon_price") else 0) + (5 if p.get("page_coupons") else 0)
+        def official(p):
+            j = " ".join(p.get("texts", [])) + " " + (p.get("shop") or "")
+            return any(k in j for k in ("官方旗舰店", "旗舰店", "官方", "品牌"))
+
+        if brand_zh:  # сначала официальные магазины, потом по размеру скидки
+            def rank(p):
+                return (official(p), p.get("discount_percent") or 0, bool(p.get("coupon_price")), p.get("quality") or 0)
+        else:
+            def rank(p):  # качество важнее, затем выгода
+                return (p.get("quality") or 0) + 1.2 * (p.get("discount_percent") or 0) \
+                    + (8 if p.get("coupon_price") else 0) + (5 if p.get("page_coupons") else 0)
         good.sort(key=rank, reverse=True)
-        head = f"🔎 «{query}» → {zh}\nПросмотрено {len(products)}, мусор отсеян: {junk}"
+        head += f"\nПросмотрено {len(products)}, мусор отсеян: {junk}"
         if unknown:
             head += f"\nНе перевёл: {' '.join(unknown)}"
         if not good:
@@ -606,19 +621,20 @@ class Monitor:
         lines = [head, ""]
         for i, p in enumerate(good[:top], 1):
             if prelim:
-                lines.append(f"{i}. {p['title'][:50]}\n{fmt_price(p['final_price'])} · {p.get('quality')}/100"
-                             + (f" · −{p['discount_percent']}%" if p.get("discount_percent") else "")
-                             + (" · купон" if p.get("coupon_price") else "")
+                lines.append(f"{i}. {'🏛 ' if official(p) else ''}{p['title'][:60]}\n"
+                             f"{fmt_price(p['final_price'])} · {p.get('quality')}/100"
+                             + (f" · −{p['discount_percent']}% (было {fmt_price(p['original_price'], False)})"
+                                if p.get("discount_percent") else "")
+                             + (" · есть купон" if p.get("coupon_price") else "")
                              + (f"\n{p['sold']}" if p.get("sold") else ""))
             else:
                 lines.append(fmt_product(p, f"{i}. {quality.verdict(p['quality'], minq)}\n"))
             lines.append("")
-        if not prelim:
-            cheapest = min(good, key=lambda p: p["final_price"])
-            lines.append(f"💰 Самый дешёвый из хороших: {cheapest['title'][:40]} — {fmt_price(cheapest['final_price'])}")
-            lines.append("Следить за ценой: /watch " + zh)
-        else:
-            lines.append("Нажми «🔎 Изучить N», чтобы бот открыл товар и проверил магазин.")
+        if brand_zh and not any(official(p) for p in good[:top]):
+            lines.append("🏛 Официальный магазин по карточкам не виден. Нажми «Изучить», бот проверит магазин внутри.")
+        lines.append("🏛 = значок официального/фирменного магазина на карточке.")
+        lines.append(COUPON_HOWTO)
+        lines.append("Нажми «🔎 Изучить N»: бот откроет товар, проверит магазин и купоны.")
         return "\n".join(lines), good[:top]
 
     def command(self, text):
@@ -674,6 +690,8 @@ class Monitor:
             for f in files:
                 self.tg.send_file(f, os.path.basename(f))
             return f"Отправил {len(files)} файл(ов). Перешли их Claude."
+        if cmd in ("/coupon", "/howto", "/kupon"):
+            return COUPON_HOWTO
         if cmd == "/depth":
             if args:
                 v = max(10, min(200, int(args[0])))
@@ -795,6 +813,11 @@ class Monitor:
         return "\n".join(s)
 
 
+COUPON_HOWTO = ("🎟 Как получить скидку: «券后 ¥X» — это цена уже с купоном. Открой товар в Pinduoduo "
+                "(скопируй название и вставь в поиск), под ценой нажми 领券 или 立即领取. "
+                "Купон применится сам при оформлении заказа. «满50减5» — скидка ¥5 при заказе от ¥50, "
+                "«无门槛» — без минимальной суммы. Мои купоны: 个人中心 → 优惠券.")
+
 HELP = """Панель управления Pinduoduo-ботом
 
 🔎 Просто напиши, что ищешь: «хочу кроссовки», «зимняя куртка мужская», «xiaomi наушники»
@@ -806,6 +829,7 @@ HELP = """Панель управления Pinduoduo-ботом
 /on — включить мониторинг, /off — пауза
 /deals — лучшие находки
 /coupons — купоны
+/howto — как воспользоваться купоном
 /search запрос — то же, что написать запрос текстом
 /watch слово [цена] — следить за товаром (без аргументов — список)
 /unwatch слово — перестать следить

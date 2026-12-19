@@ -7,7 +7,9 @@ import re
 
 STOP = ["хочу", "найди", "найти", "мне", "себе", "пожалуйста", "нужен", "нужна", "нужно", "нужны", "ищу",
         "купить", "подбери", "подобрать", "покажи", "какой", "какие", "лучший", "лучшие", "хороший", "хорошие",
-        "хорошую", "дешево", "дёшево", "недорого", "недорогие", "недорогой", "для", "мой", "моя", "мои"]
+        "хорошую", "со", "скидкой", "скидка", "скидками", "скидке", "большой", "большая", "официального",
+        "официальный", "официальные", "магазина", "магазин", "производителя", "производитель", "бренд", "бренда",
+        "фирменный", "фирменные", "оригинал", "оригинальные", "от", "на", "по", "дешево", "дёшево", "недорого", "недорогие", "недорогой", "для", "мой", "моя", "мои"]
 
 # порядок важен: более длинные фразы раньше
 WORDS = [
@@ -49,6 +51,39 @@ WORDS = [
 ]
 
 
+# Бренды: латиница/кириллица → как они пишутся в Pinduoduo
+BRANDS = {
+    "camel": "骆驼", "кэмел": "骆驼", "кемел": "骆驼", "nike": "耐克", "найк": "耐克", "найки": "耐克",
+    "adidas": "阿迪达斯", "адидас": "阿迪达斯", "asics": "亚瑟士", "асикс": "亚瑟士", "li-ning": "李宁",
+    "lining": "李宁", "li ning": "李宁", "ли нинг": "李宁", "anta": "安踏", "анта": "安踏", "puma": "彪马",
+    "пума": "彪马", "new balance": "new balance", "нью баланс": "new balance", "skechers": "斯凯奇",
+    "скечерс": "斯凯奇", "xtep": "特步", "peak": "匹克", "361": "361度", "erke": "鸿星尔克", "fila": "斐乐",
+    "vans": "vans", "converse": "匡威", "конверс": "匡威", "reebok": "锐步", "рибок": "锐步",
+    "under armour": "安德玛", "the north face": "北面", "north face": "北面", "columbia": "哥伦比亚",
+    "jeep": "jeep", "джип": "jeep", "uniqlo": "优衣库", "юникло": "优衣库", "bosideng": "波司登",
+    "xiaomi": "小米", "сяоми": "小米", "ксиоми": "小米", "mi": "小米", "huawei": "华为", "хуавей": "华为",
+    "honor": "荣耀", "хонор": "荣耀", "samsung": "三星", "самсунг": "三星", "apple": "苹果", "эпл": "苹果",
+    "эппл": "苹果", "oppo": "oppo", "vivo": "vivo", "realme": "真我", "oneplus": "一加", "lenovo": "联想",
+    "леново": "联想", "dyson": "戴森", "дайсон": "戴森", "philips": "飞利浦", "филипс": "飞利浦", "midea": "美的",
+    "мидеа": "美的", "haier": "海尔", "gree": "格力", "supor": "苏泊尔", "joyoung": "九阳", "lego": "乐高",
+    "лего": "乐高", "baseus": "倍思", "бейсус": "倍思", "anker": "安克", "анкер": "安克", "ugreen": "绿联",
+    "уграин": "绿联", "logitech": "罗技", "логитек": "罗技", "sony": "索尼", "сони": "索尼", "jbl": "jbl",
+    "edifier": "漫步者", "lancome": "兰蔻", "loreal": "欧莱雅", "l'oreal": "欧莱雅", "loreal paris": "欧莱雅",
+}
+
+
+def brand_in(query):
+    """Найти бренд в запросе. Возвращает (китайское имя, как написал пользователь) или (None, None)."""
+    low = " " + re.sub(r"[^\w\s'-]", " ", query.lower()) + " "
+    for name in sorted(BRANDS, key=len, reverse=True):
+        if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", low):
+            return BRANDS[name], name
+    for zh in set(BRANDS.values()):
+        if has_cjk(zh) and zh in query:
+            return zh, zh
+    return None, None
+
+
 def has_cjk(text):
     return bool(re.search(r"[\u4e00-\u9fff]", text))
 
@@ -62,7 +97,7 @@ def to_chinese(query, extra=None):
     for w in STOP:
         low = re.sub(rf"\s{w}\s", " ", low)
     out = []
-    pairs = list((extra or {}).items()) + WORDS
+    pairs = list((extra or {}).items()) + WORDS + list(BRANDS.items())
     for ru, zh in sorted(pairs, key=lambda x: -len(x[0])):
         # длинные слова ловим по основе («зимн» → зимнюю/зимняя), короткие — только целиком
         pat = rf"(?<!\w){re.escape(ru[:-1] if len(ru) > 5 else ru)}\w*" if len(ru) > 4 else rf"(?<!\w){re.escape(ru)}(?!\w)"
@@ -73,6 +108,10 @@ def to_chinese(query, extra=None):
     rest = [w for w in low.split() if len(w) > 1 and not w.isdigit()]
     # бренды латиницей (xiaomi, nike) оставляем как есть — PDD их понимает
     latin = [w for w in rest if re.fullmatch(r"[a-z0-9\-]+", w)]
-    zh = "".join(z for _, z in sorted(out)) + (" " + " ".join(latin) if latin else "")
+    brand_zh = set(BRANDS.values())
+    parts = [z for _, z in sorted(out)]
+    brands = [z for z in parts if z in brand_zh]
+    rest_zh = [z for z in parts if z not in brand_zh]
+    zh = (" ".join(brands) + " " if brands else "") + "".join(rest_zh) + (" " + " ".join(latin) if latin else "")
     unknown = [w for w in rest if w not in latin]
     return zh.strip(), unknown

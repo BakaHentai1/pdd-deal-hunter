@@ -63,7 +63,7 @@ class TestTranslate(unittest.TestCase):
         self.assertEqual(to_chinese("Хочу найти себе кроссовки")[0], "运动鞋")
         self.assertEqual(to_chinese("зимняя куртка")[0], "冬季外套")
         self.assertEqual(to_chinese("运动鞋 男")[0], "运动鞋 男")
-        self.assertIn("xiaomi", to_chinese("xiaomi наушники")[0])
+        self.assertEqual(to_chinese("кроссовки Camel со скидкой")[0], "骆驼 运动鞋")
 
 
 if __name__ == "__main__":
