@@ -10,6 +10,7 @@
   python main.py scan [раздел]    один полный обход (или один раздел) с сохранением в базу
   python main.py run              мониторинг по расписанию + Telegram-панель
   python main.py stop             остановить запущенный мониторинг
+  python main.py settoken ТОКЕН   сохранить токен Telegram-бота
   python main.py deals | coupons  показать сохранённое в базе
 """
 import logging
@@ -135,6 +136,9 @@ def main():
     elif cmd in ("deals", "coupons"):
         from pdd.monitor import Monitor
         print(Monitor(cfg).command("/" + cmd))
+    elif cmd == "settoken":
+        config.save_value("tg_token", args[0].strip())
+        print("Токен сохранён. Запусти: python main.py run — и напиши боту /start")
     elif cmd == "stop":
         open(os.path.join(cfg["data_dir"], "STOP"), "w").close()
         print("Сигнал остановки отправлен (сработает после текущего шага/ожидания; Telegram /stop — сразу)")
