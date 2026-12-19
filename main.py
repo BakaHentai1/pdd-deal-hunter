@@ -10,6 +10,7 @@
   python main.py scan [раздел]    один полный обход (или один раздел) с сохранением в базу
   python main.py run              мониторинг по расписанию + Telegram-панель
   python main.py stop             остановить запущенный мониторинг
+  python main.py deals | coupons  показать сохранённое в базе
 """
 import logging
 import os
@@ -113,6 +114,10 @@ def main():
         m = Monitor(cfg)
         if cmd == "scan":
             print(m.scan(args[0] if args else None))
+            print("\n=== Лучшие находки ===")
+            print(m.command("/deals"))
+            print("\n=== Купоны ===")
+            print(m.command("/coupons"))
         else:
             lock = os.path.join(cfg["data_dir"], "run.pid")
             if os.path.exists(lock):
@@ -127,6 +132,9 @@ def main():
                 m.loop()
             finally:
                 os.remove(lock)
+    elif cmd in ("deals", "coupons"):
+        from pdd.monitor import Monitor
+        print(Monitor(cfg).command("/" + cmd))
     elif cmd == "stop":
         open(os.path.join(cfg["data_dir"], "STOP"), "w").close()
         print("Сигнал остановки отправлен (сработает после текущего шага/ожидания; Telegram /stop — сразу)")
