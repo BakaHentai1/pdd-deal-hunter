@@ -49,13 +49,6 @@ class TestPanel(unittest.TestCase):
         self.assertIn("吸尘器", self.m.command("/brand 小米"))
 
 
-class TestBrandExtract(unittest.TestCase):
-    def test_brand_of(self):
-        from pdd.extract import brand_of
-        self.assertEqual(brand_of("【贝德拉】智能动感单车"), "贝德拉")
-        self.assertEqual(brand_of("无线吸尘器", ["美的官方旗舰店"]), "美的")
-        self.assertEqual(brand_of("无线吸尘器"), "")
-
     def test_guest_access(self):
         self.m.tg.send = lambda *a, **k: None
         self.assertIn("только для владельца", self.m.command("/scan", chat="42", owner=False))
@@ -65,6 +58,13 @@ class TestBrandExtract(unittest.TestCase):
         self.m.command("/deny 42")
         self.assertNotIn("42", self.m.guests())
 
+
+class TestBrandExtract(unittest.TestCase):
+    def test_brand_of(self):
+        from pdd.extract import brand_of
+        self.assertEqual(brand_of("【贝德拉】智能动感单车"), "贝德拉")
+        self.assertEqual(brand_of("无线吸尘器", ["美的官方旗舰店"]), "美的")
+        self.assertEqual(brand_of("无线吸尘器"), "")
 
 class TestTranslate(unittest.TestCase):
     def test_ru_to_zh(self):
