@@ -40,6 +40,9 @@ class DB:
         self.con = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
         self.con.row_factory = sqlite3.Row
         self.con.executescript(SCHEMA)
+        cols = {r["name"] for r in self.con.execute("PRAGMA table_info(products)")}
+        if "brand" not in cols:
+            self.con.execute("ALTER TABLE products ADD COLUMN brand TEXT DEFAULT ''")
         self.con.commit()
 
     # ---------- товары ----------
@@ -53,13 +56,15 @@ class DB:
             self.con.execute(
                 "UPDATE products SET last_seen=?, last_price=?, min_price=MIN(min_price, ?), "
                 "max_price=MAX(max_price, ?), original_price=COALESCE(?, original_price), coupon_price=?, "
-                "promos=?, sold=?, section=? WHERE key=?",
-                (now, fp, fp, fp, p["original_price"], p["coupon_price"], promos, p["sold"], p["section"], p["key"]))
+                "promos=?, sold=?, section=?, brand=COALESCE(NULLIF(?, ''), brand) WHERE key=?",
+                (now, fp, fp, fp, p["original_price"], p["coupon_price"], promos, p["sold"], p["section"],
+                 p.get("brand", ""), p["key"]))
         else:
             self.con.execute(
-                "INSERT INTO products VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO products(key, title, section, first_seen, last_seen, last_price, min_price, max_price, "
+                "original_price, coupon_price, promos, sold, brand) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (p["key"], p["title"], p["section"], now, now, fp, fp, fp,
-                 p["original_price"], p["coupon_price"], promos, p["sold"]))
+                 p["original_price"], p["coupon_price"], promos, p["sold"], p.get("brand", "")))
         last = self.con.execute("SELECT final_price FROM price_history WHERE key=? ORDER BY ts DESC LIMIT 1",
                                 (p["key"],)).fetchone()
         if not last or last["final_price"] != fp:
@@ -77,6 +82,16 @@ class DB:
     def find_products(self, word, limit=20):
         return [dict(r) for r in self.con.execute(
             "SELECT * FROM products WHERE title LIKE ? ORDER BY last_seen DESC LIMIT ?", (f"%{word}%", limit))]
+
+    def by_brand(self, word, limit=20):
+        return [dict(r) for r in self.con.execute(
+            "SELECT * FROM products WHERE brand LIKE ? OR title LIKE ? ORDER BY last_price ASC LIMIT ?",
+            (f"%{word}%", f"%{word}%", limit))]
+
+    def brands(self, limit=30):
+        return [dict(r) for r in self.con.execute(
+            "SELECT brand, COUNT(*) n, MIN(last_price) mn FROM products WHERE brand != '' "
+            "GROUP BY brand ORDER BY n DESC LIMIT ?", (limit,))]
 
     def best_deals(self, limit=15, since_hours=48):
         return [dict(r) for r in self.con.execute(

@@ -23,6 +23,8 @@ class Telegram:
         with urllib.request.urlopen(url, data=data, timeout=timeout) as r:
             return json.loads(r.read().decode())
 
+    keyboard = None  # JSON reply_markup, задаётся монитором
+
     def send(self, text, chat_id=None):
         if not self.enabled:
             print(text)
@@ -34,8 +36,10 @@ class Telegram:
             return
         for i in range(0, len(text), 3900):
             try:
-                self._call("sendMessage", {"chat_id": cid, "text": text[i:i + 3900],
-                                           "disable_web_page_preview": "true"})
+                params = {"chat_id": cid, "text": text[i:i + 3900], "disable_web_page_preview": "true"}
+                if self.keyboard:
+                    params["reply_markup"] = self.keyboard
+                self._call("sendMessage", params)
             except Exception as e:  # сеть — не повод падать мониторингу
                 log.error("Telegram send error: %s", e)
 

@@ -1,6 +1,8 @@
 """Обход разделов, анализ, уведомления, планировщик и управление через Telegram."""
+import json
 import logging
 import os
+import urllib.parse
 import random
 import threading
 import time
@@ -33,6 +35,8 @@ def fmt_product(p, head=""):
         lines.append(f"Цена после купона (券后): {fmt_price(p['coupon_price'])}")
     if p.get("promos"):
         lines.append("Условия: " + ", ".join(p["promos"]))
+    if p.get("brand"):
+        lines.append(f"Бренд: {p['brand']}")
     if p.get("sold"):
         lines.append(p["sold"])
     lines.append(f"Где: {p.get('section', '')} — найти по названию")
@@ -134,6 +138,19 @@ class Scanner:
                 total_c += len(coupons)
                 self.process(products, coupons)
                 self.dev.pause(2, 5)
+            if not only and self.cfg.get("watch_search", True):
+                for w in self.db.watchlist():
+                    try:
+                        products = self.search(w["keyword"])
+                        total_p += len(products)
+                        self.process(products, [])
+                    except NeedUser:
+                        raise
+                    except Exception as e:
+                        log.error("поиск «%s»: %s", w["keyword"], e)
+                        errors.append(f"поиск {w['keyword']}: {e}")
+                        self.recover()
+                    self.dev.pause(2, 5)
             status = "ok" if not errors else "partial"
             self.db.run_finish(rid, status, total_p, total_c, "; ".join(errors))
             return status, total_p, total_c, errors
@@ -148,6 +165,24 @@ class Scanner:
                 self.dev.anim_restore()
             except Exception:
                 log.exception("не удалось вернуть анимации")
+
+    def search(self, keyword, pages=2):
+        """Поиск товара в приложении через ссылку pinduoduo:// (русский/китайский текст без клавиатуры)."""
+        self.dev.ensure_app()
+        q = urllib.parse.quote(keyword)
+        self.dev.sh(f"am start -a android.intent.action.VIEW -p {self.cfg['package']} "
+                    f"-d 'pinduoduo://com.xunmeng.pinduoduo/search_result.html?search_key={q}'")
+        time.sleep(4)
+        nodes = self.snapshot()
+        products = []
+        for page in range(pages):
+            products += extract.extract_products(nodes, f"Поиск: {keyword}")
+            if page + 1 < pages:
+                self.dev.scroll()
+                nodes = self.snapshot()
+        log.info("Поиск «%s»: товаров %d", keyword, len(products))
+        self.dev.back()
+        return products
 
     def preflight(self):
         lvl, charging = self.dev.battery()
@@ -297,6 +332,8 @@ class Monitor:
 
     # ---------- Telegram-панель ----------
     def bot_loop(self):
+        self.tg.keyboard = json.dumps({"keyboard": [[b for b in row] for row in KEYBOARD],
+                                       "resize_keyboard": True}, ensure_ascii=False)
         while not self.stopped():
             for chat, text in self.tg.updates():
                 if not self.tg.chat_id:
@@ -311,7 +348,10 @@ class Monitor:
                     self.tg.send(f"ошибка: {e}", chat)
 
     def command(self, text):
+        text = BUTTONS.get(text.strip(), text)
         parts = text.split()
+        if not parts:
+            return HELP
         cmd = parts[0].lower().split("@")[0]
         args = parts[1:]
         if cmd in ("/start", "/help"):
@@ -325,17 +365,32 @@ class Monitor:
                 self.wake.set()
             threading.Thread(target=manual, daemon=True).start()
             return "🔍 Запускаю обход…"
-        if cmd == "/pause":
+        if cmd in ("/pause", "/off"):
             self.set_paused(True, "вручную")
             return "⏸ Пауза"
-        if cmd == "/resume":
+        if cmd in ("/resume", "/on"):
             self.set_paused(False)
             self.wake.set()
             return "▶️ Продолжаю"
-        if cmd == "/stop":
+        if cmd in ("/stop", "/shutdown"):
             open(self.stop_file, "w").close()
             self.wake.set()
-            return "Останавливаюсь…"
+            return "Выключаю программу. Снова запустить: ./start.sh в Termux. (Просто паузу даёт /off)"
+        if cmd == "/brand":
+            if not args:
+                rows = self.db.brands()
+                return ("Бренды в базе:\n" + "\n".join(f"• {r['brand']} — {r['n']} шт, от {fmt_price(r['mn'])}" for r in rows)
+                        if rows else "Брендов пока нет") + \
+                    "\n\n/brand имя — товары бренда\n/watch имя [цена] — искать бренд в приложении при каждом обходе"
+            word = " ".join(args)
+            rows = self.db.by_brand(word)
+            out = "\n\n".join(f"{r['title'][:60]}\n{fmt_price(r['last_price'])} (мин {fmt_price(r['min_price'])})"
+                               for r in rows) or "в базе пока нет"
+            return out + f"\n\nЧтобы искать «{word}» в приложении при каждом обходе: /watch {word} [макс_цена]"
+        if cmd == "/find":
+            rows = self.db.find_products(" ".join(args), 10)
+            return "\n\n".join(f"{r['title'][:60]}\n{fmt_price(r['last_price'])} (мин {fmt_price(r['min_price'])}) — {r['section']}"
+                                for r in rows) or "в базе не нашёл"
         if cmd == "/interval":
             if not args:
                 return f"Интервал: {self.db.get('interval_minutes', self.cfg['interval_minutes'])} мин"
@@ -355,7 +410,9 @@ class Monitor:
         if cmd == "/watch":
             if not args:
                 rows = self.db.watchlist()
-                return "\n".join(f"• {r['keyword']} ≤ {fmt_price(r['max_price'])}" for r in rows) or "список пуст"
+                return ("\n".join(f"• {r['keyword']} ≤ {fmt_price(r['max_price'])}" for r in rows) or "список пуст") + \
+                    "\n\nДобавить: /watch название [макс_цена], напр. /watch 吸尘器 300\n" \
+                    "Китайское слово можно скопировать из /deals или из приложения."
             price = None
             if len(args) > 1:
                 try:
@@ -399,16 +456,25 @@ class Monitor:
         return "\n".join(s)
 
 
-HELP = """Команды:
-/status — состояние
-/scan [раздел] — обход сейчас
+HELP = """Панель управления Pinduoduo-ботом
+
+Кнопки внизу или команды:
+/status — состояние, телефон, последние обходы
+/scan — обойти сейчас (/scan flash — один раздел)
+/on — включить мониторинг, /off — пауза
 /deals — лучшие находки
 /coupons — купоны
-/watch слово [макс_цена] — следить (без аргументов — список)
-/unwatch слово — перестать
+/watch слово [цена] — следить за товаром (без аргументов — список)
+/unwatch слово — перестать следить
+/find слово — найти товар в базе
+/brand [имя] — бренды/производители и их товары
 /history слово — история цен
-/interval N — частота, минут
-/pause, /resume — пауза
-/stop — остановить мониторинг
+/interval N — обход раз в N минут (мин. 10)
+/shutdown — выключить программу
 
 Бот ничего не покупает и не оплачивает."""
+
+KEYBOARD = [["📊 Статус", "🔍 Обойти сейчас"], ["🔥 Скидки", "🎟 Купоны"],
+            ["👀 Наблюдение", "🏷 Бренды"], ["▶️ Вкл", "⏸ Пауза"], ["❓ Помощь"]]
+BUTTONS = {"📊 Статус": "/status", "🔍 Обойти сейчас": "/scan", "🔥 Скидки": "/deals", "🎟 Купоны": "/coupons",
+           "👀 Наблюдение": "/watch", "🏷 Бренды": "/brand", "❓ Помощь": "/help", "▶️ Вкл": "/on", "⏸ Пауза": "/off"}

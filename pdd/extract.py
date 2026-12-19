@@ -105,6 +105,22 @@ def _title(texts):
     return best
 
 
+BRAND_RE = re.compile(r"^\s*[【\[]([^】\]]{1,20})[】\]]")
+SHOP_RE = re.compile(r"(\S{1,15}?)(?:官方旗舰店|旗舰店|专卖店|官方店|专营店)")
+
+
+def brand_of(title, texts=()):
+    """Бренд: 【小米】 в начале названия или «XXX旗舰店» на карточке."""
+    m = BRAND_RE.match(title)
+    if m:
+        return m.group(1).strip()
+    for t in texts:
+        m = SHOP_RE.search(t)
+        if m:
+            return m.group(1)
+    return ""
+
+
 def product_key(title):
     return hashlib.sha1(title.encode("utf-8")).hexdigest()[:12]
 
@@ -160,6 +176,7 @@ def extract_products(nodes, section=""):
             "discount_percent": discount,
             "promos": promos,
             "sold": sold,
+            "brand": brand_of(title, t),
             "tap": n.center,
             "texts": t,
         })

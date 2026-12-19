@@ -1,0 +1,61 @@
+import tempfile
+import unittest
+
+from pdd import config
+from pdd.monitor import Monitor
+
+
+class TestPanel(unittest.TestCase):
+    def setUp(self):
+        cfg = config.load()
+        cfg["data_dir"] = tempfile.mkdtemp()
+        cfg["tg_token"] = ""
+        self.m = Monitor(cfg)
+
+    def test_watch_flow(self):
+        self.assertIn("吸尘器", self.m.command("/watch 吸尘器 300"))
+        self.assertIn("≤ ¥300", self.m.command("👀 Наблюдение"))
+        self.m.command("/unwatch 吸尘器")
+        self.assertIn("список пуст", self.m.command("/watch"))
+
+    def test_pause_resume_interval(self):
+        self.m.command("⏸ Пауза")
+        self.assertTrue(self.m.paused)
+        self.m.command("/on")
+        self.assertFalse(self.m.paused)
+        self.assertIn("30", self.m.command("/interval 30"))
+        self.assertIn("10", self.m.command("/interval 1"))
+
+    def test_alerts_and_history(self):
+        p = {"key": "k1", "title": "测试商品标题很长", "section": "s", "price": 100.0, "final_price": 100.0,
+             "coupon_price": None, "original_price": None, "discount_percent": 0, "promos": [], "sold": ""}
+        sent = []
+        self.m.scanner.tg.send = lambda t, *a: sent.append(t)
+        self.m.scanner.process([p], [])
+        p2 = dict(p, final_price=80.0, price=80.0)
+        self.m.scanner.process([p2], [])
+        self.assertTrue(any("снизилась" in t for t in sent), sent)
+        n = len(sent)
+        self.m.scanner.process([p2], [])  # повтор — без нового уведомления
+        self.assertEqual(len(sent), n)
+        self.assertIn("¥80", self.m.command("/history 测试"))
+
+    def test_brand(self):
+        p = {"key": "k2", "title": "【小米】无线吸尘器2 Lite家用", "section": "s", "price": 399.0,
+             "final_price": 399.0, "coupon_price": None, "original_price": None, "discount_percent": 0,
+             "promos": [], "sold": "", "brand": "小米"}
+        self.m.scanner.process([p], [])
+        self.assertIn("小米 — 1", self.m.command("🏷 Бренды"))
+        self.assertIn("吸尘器", self.m.command("/brand 小米"))
+
+
+class TestBrandExtract(unittest.TestCase):
+    def test_brand_of(self):
+        from pdd.extract import brand_of
+        self.assertEqual(brand_of("【贝德拉】智能动感单车"), "贝德拉")
+        self.assertEqual(brand_of("无线吸尘器", ["美的官方旗舰店"]), "美的")
+        self.assertEqual(brand_of("无线吸尘器"), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
