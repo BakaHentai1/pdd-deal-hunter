@@ -9,7 +9,7 @@ import time
 from datetime import datetime
 
 from . import config as config_mod
-from . import extract, ui
+from . import extract, quality, translate, ui
 from .db import DB
 from .device import Device, DeviceError
 from .telegram import Telegram
@@ -37,6 +37,18 @@ def fmt_product(p, head=""):
         lines.append("Условия: " + ", ".join(p["promos"]))
     if p.get("brand"):
         lines.append(f"Бренд: {p['brand']}")
+    if p.get("quality") is not None:
+        q = f"Качество: {p['quality']}/100"
+        if p.get("shop"):
+            q += f" · Магазин: {p['shop']}"
+        if p.get("quality_note"):
+            q += f" ({p['quality_note']})"
+        lines.append(q)
+    if p.get("page_coupons"):
+        lines.append("Купоны на странице: " + "; ".join(
+            f"{fmt_price(c['amount'])}" + (" без порога" if c["min_order"] == 0 else
+                                           (f" от {fmt_price(c['min_order'])}" if c["min_order"] else ""))
+            for c in p["page_coupons"][:4]))
     if p.get("sold"):
         lines.append(p["sold"])
     lines.append(f"Где: {p.get('section', '')} — найти по названию")
@@ -47,6 +59,7 @@ class Scanner:
     def __init__(self, cfg, db, tg):
         self.cfg, self.db, self.tg = cfg, db, tg
         self.dev = Device(cfg)
+        self.details_left = cfg["max_details_per_scan"]
 
     # ---------- навигация ----------
     def snapshot(self):
@@ -96,6 +109,83 @@ class Scanner:
         return nodes
 
     # ---------- один раздел ----------
+    # ---------- оценка качества ----------
+    def rate_page(self, page_products):
+        """Посчитать оценку по карточке; для лучших кандидатов зайти внутрь и оценить магазин."""
+        cfg = self.cfg
+        for p in page_products:
+            p["card_score"], p["signals"] = quality.card_score(p)
+            p["quality"] = p["card_score"]
+            cached = self.db.product(p["key"])
+            if cached and cached.get("detail_ts") and time.time() - cached["detail_ts"] < cfg["detail_cache_hours"] * 3600:
+                p.update(quality=cached["quality"], shop=cached["shop"], shop_type=cached["shop_type"],
+                         quality_note=cached["quality_note"], cached=True)
+        if not cfg.get("inspect_details", True):
+            return
+        cands = [p for p in page_products if not p.get("cached")
+                 and p["card_score"] >= cfg["min_quality"] - 25
+                 and (p.get("discount_percent") or p.get("coupon_price") or p.get("promos"))]
+        cands.sort(key=lambda p: (p["card_score"], p.get("discount_percent") or 0), reverse=True)
+        for p in cands[:cfg["details_per_page"]]:
+            if self.details_left <= 0:
+                return
+            self.details_left -= 1
+            try:
+                self.inspect(p)
+            except NeedUser:
+                raise
+            except Exception as e:
+                log.warning("карточка «%s»: %s", p["title"][:20], e)
+                self.recover_to_list(p)
+
+    def inspect(self, p):
+        """Открыть товар, прочитать магазин/отзывы/купоны, вернуться назад. Ничего не нажимает кроме карточки."""
+        self.dev.tap(*p["tap"])
+        time.sleep(2.5)
+        nodes = self.snapshot()
+        texts = " ".join(n.label for n in nodes)
+        if not any(k in texts for k in ("发起拼单", "单独购买", "进店", "商品评价", "店铺", "拼单")):
+            log.info("после нажатия открылась не карточка товара — назад")
+            self.recover_to_list(p)
+            return
+        all_nodes = list(nodes)
+        for _ in range(2):  # блок магазина обычно ниже отзывов
+            self.dev.scroll(ratio=0.5)
+            all_nodes += self.snapshot()
+        d = quality.extract_detail(all_nodes)
+        ds = quality.detail_score(d)
+        p["quality"] = quality.combined(p["card_score"], ds)
+        p["shop"], p["shop_type"] = d["shop"], d["shop_type"]
+        note = []
+        if d["shop_type"]:
+            note.append(d["shop_type"])
+        if d["shop_sold_n"]:
+            note.append(f"продаж магазина {d['shop_sold_n']:,}".replace(",", " "))
+        if d["good_rate"] is not None:
+            note.append(f"хороших отзывов {d['good_rate']:g}%")
+        if d["higher"] or d["lower"]:
+            note.append(f"выше рынка {d['higher']}, ниже {d['lower']}")
+        p["quality_note"] = ", ".join(note)
+        p["page_coupons"] = d["coupons"]
+        p["detail"] = True
+        self.db.upsert_shop(d, ds)
+        log.info("карточка «%s»: магазин %s, оценка %s", p["title"][:20], d["shop"] or "?", p["quality"])
+        self.recover_to_list(p)
+
+    def recover_to_list(self, p):
+        """Вернуться из карточки к списку (с обработкой окна «точно уйти?»)."""
+        for _ in range(3):
+            self.dev.back()
+            nodes = self.snapshot()
+            if ui.find_text(nodes, p["title"][:8]) or not any(
+                    k in " ".join(n.label for n in nodes) for k in ("发起拼单", "单独购买", "进店")):
+                return
+            for leave in ("残忍离开", "狠心离开", "确定离开", "放弃", "暂不"):
+                n = ui.find_text(nodes, leave)
+                if n:
+                    self.dev.tap(*n.center)
+                    return
+
     def scan_section(self, sec):
         nodes = self.open_path(sec.get("path", []))
         products, coupons = [], []
@@ -103,16 +193,20 @@ class Scanner:
             if sec.get("kind") == "coupons":
                 coupons += extract.extract_coupons(nodes, sec["title"])
             else:
-                products += extract.extract_products(nodes, sec["title"])
+                page_products = extract.extract_products(nodes, sec["title"])
+                self.rate_page(page_products)
+                products += page_products
             if page + 1 < sec.get("pages", 2):
                 self.dev.scroll()
                 nodes = self.snapshot()
+        products = list({p["key"]: p for p in products}.values())
         log.info("Раздел %s: товаров %d, купонов %d", sec["name"], len(products), len(coupons))
         return products, coupons
 
     # ---------- полный обход ----------
     def run_once(self, only=None):
         rid = self.db.run_start()
+        self.details_left = self.cfg["max_details_per_scan"]
         total_p = total_c = 0
         errors = []
         try:
@@ -176,10 +270,13 @@ class Scanner:
         nodes = self.snapshot()
         products = []
         for page in range(pages):
-            products += extract.extract_products(nodes, f"Поиск: {keyword}")
+            page_products = extract.extract_products(nodes, f"Поиск: {keyword}")
+            self.rate_page(page_products)
+            products += page_products
             if page + 1 < pages:
                 self.dev.scroll()
                 nodes = self.snapshot()
+        products = list({p["key"]: p for p in products}.values())
         log.info("Поиск «%s»: товаров %d", keyword, len(products))
         self.dev.back()
         return products
@@ -204,8 +301,14 @@ class Scanner:
     def process(self, products, coupons):
         cfg = self.cfg
         watch = self.db.watchlist()
+        minq = cfg["min_quality"]
         for p in products:
             prev = self.db.upsert_product(p)
+            if p.get("quality") is not None:
+                self.db.set_quality(p["key"], p["quality"], p.get("shop", ""), p.get("shop_type", ""),
+                                    p.get("quality_note", ""), detail=bool(p.get("detail")))
+            if cfg.get("quality_filter", True) and (p.get("quality") or 0) < minq:
+                continue  # барахло — молчим
             fp = p["final_price"]
             # 1) снижение цены относительно прошлого наблюдения
             if prev and prev["last_price"] and fp < prev["last_price"] * (1 - cfg["price_drop_percent"] / 100):
@@ -347,11 +450,61 @@ class Monitor:
                 except Exception as e:
                     self.tg.send(f"ошибка: {e}", chat)
 
+    def product_search(self, query, top=6):
+        """«хочу кроссовки» → поиск в Pinduoduo → фильтр качества → топ предложений."""
+        zh, unknown = translate.to_chinese(query, self.cfg.get("dictionary"))
+        if not zh:
+            return (f"Не понял, что искать: {' '.join(unknown)}. Напиши по-китайски или проще, "
+                    "например «кроссовки мужские», или /search 运动鞋")
+        with self.lock:
+            sc = self.scanner
+            sc.details_left = self.cfg.get("search_details", 6)
+            try:
+                sc.preflight()
+                products = sc.search(zh, pages=self.cfg.get("search_pages", 3))
+            except NeedUser as e:
+                self.set_paused(True, str(e))
+                return f"⛔ Нужна твоя помощь: {e}. Реши на телефоне и нажми ▶️ Вкл"
+            finally:
+                try:
+                    sc.dev.anim_restore()
+                except Exception:
+                    pass
+            sc.process(products, [])
+        if not products:
+            return f"По запросу «{zh}» ничего не прочитал. Возможно, поиск по ссылке не сработал — пришли скрин телефона."
+        minq = self.cfg["min_quality"]
+        good = [p for p in products if (p.get("quality") or 0) >= minq]
+        junk = len(products) - len(good)
+
+        def rank(p):  # качество важнее, затем выгода и цена
+            return (p.get("quality") or 0) + 1.2 * (p.get("discount_percent") or 0) \
+                + (8 if p.get("coupon_price") else 0) + (5 if p.get("page_coupons") else 0)
+        good.sort(key=rank, reverse=True)
+        head = f"🔎 «{query}» → {zh}\nПросмотрено {len(products)}, мусор отсеян: {junk}"
+        if unknown:
+            head += f"\nНе перевёл: {' '.join(unknown)}"
+        if not good:
+            return head + "\n\nНичего не прошло фильтр качества. Снизить порог: /quality 35"
+        cheapest = min(good, key=lambda p: p["final_price"])
+        lines = [head, ""]
+        for i, p in enumerate(good[:top], 1):
+            lines.append(fmt_product(p, f"{i}. {quality.verdict(p['quality'], minq)}\n"))
+            lines.append("")
+        lines.append(f"💰 Самый дешёвый из хороших: {cheapest['title'][:40]} — {fmt_price(cheapest['final_price'])}")
+        lines.append("Следить за ценой: /watch " + zh)
+        return "\n".join(lines)
+
     def command(self, text):
         text = BUTTONS.get(text.strip(), text)
         parts = text.split()
         if not parts:
             return HELP
+        if not text.startswith("/"):
+            # свободный текст = поиск товара
+            threading.Thread(target=lambda: self.tg.send(self.product_search(text)), daemon=True).start()
+            zh, _ = translate.to_chinese(text, self.cfg.get("dictionary"))
+            return f"🔎 Ищу «{zh or text}» в Pinduoduo и проверяю магазины… это 2–4 минуты, телефон не трогай"
         cmd = parts[0].lower().split("@")[0]
         args = parts[1:]
         if cmd in ("/start", "/help"):
@@ -376,6 +529,10 @@ class Monitor:
             open(self.stop_file, "w").close()
             self.wake.set()
             return "Выключаю программу. Снова запустить: ./start.sh в Termux. (Просто паузу даёт /off)"
+        if cmd == "/search":
+            if not args:
+                return "Напиши что ищешь: /search кроссовки мужские, или просто «хочу куртку»"
+            return self.command(" ".join(args))
         if cmd == "/brand":
             if not args:
                 rows = self.db.brands()
@@ -399,10 +556,40 @@ class Monitor:
             self.wake.set()
             return f"Интервал: {max(10, int(args[0]))} мин"
         if cmd == "/deals":
-            rows = self.db.best_deals()
-            return "\n\n".join(f"{r['title'][:40]}\n{fmt_price(r['last_price'])}"
-                               + (f" (было {fmt_price(r['original_price'])}, −{round(r['disc'])}%)" if r['disc'] > 0 else "")
-                               for r in rows) or "пока пусто"
+            minq = self.cfg["min_quality"] if self.cfg.get("quality_filter", True) else 0
+            rows = self.db.best_deals(min_quality=minq)
+            out = []
+            for r in rows:
+                line = f"{r['title'][:45]}\n{fmt_price(r['last_price'])}"
+                if r["disc"] > 0:
+                    line += f" (было {fmt_price(r['original_price'])}, −{round(r['disc'])}%)"
+                if r["coupon_price"]:
+                    line += " · купон"
+                q = r.get("quality")
+                line += f"\n{quality.verdict(q or 0, self.cfg['min_quality'])} {q if q is not None else '?'}/100"
+                if r.get("shop"):
+                    line += f" · {r['shop']}"
+                if r.get("quality_note"):
+                    line += f" ({r['quality_note']})"
+                out.append(line)
+            junk = self.db.junk_count(self.cfg["min_quality"])
+            tail = f"\n\n🗑 Отсеяно как мусор: {junk}" if junk else ""
+            return ("\n\n".join(out) or "Пока нет товаров, прошедших фильтр качества") + tail
+        if cmd == "/shops":
+            rows = self.db.shops(worst=bool(args and args[0] in ("bad", "worst", "плохие")))
+            return "\n".join(f"{quality.verdict(r['score'], self.cfg['min_quality'])[:1]} {r['name']} — {r['score']}/100"
+                             + (f", {r['shop_type']}" if r['shop_type'] else "")
+                             + (f", продаж {r['sold_n']:,}".replace(",", " ") if r['sold_n'] else "")
+                             + (f", отзывы {r['good_rate']:g}%" if r['good_rate'] else "")
+                             for r in rows) or "Магазинов пока нет: бот заходит в карточки во время обхода"
+        if cmd == "/quality":
+            if args:
+                v = max(0, min(100, int(args[0])))
+                self.cfg["min_quality"] = v
+                config_mod.save_value("min_quality", v)
+            return (f"Порог качества: {self.cfg['min_quality']}/100. Ниже — мусор, уведомлений нет.\n"
+                    "Оценка: продажи и отзывы, бренд, 旗舰店/官方, 百亿补贴/政府补贴, рейтинг магазина «高于同行».\n"
+                    "Изменить: /quality 60")
         if cmd == "/coupons":
             rows = self.db.coupons()
             return "\n\n".join(f"{fmt_price(r['amount'])} от {fmt_price(r['min_order'])} {r['valid']}\n{r['text'][:80]}"
@@ -458,16 +645,22 @@ class Monitor:
 
 HELP = """Панель управления Pinduoduo-ботом
 
+🔎 Просто напиши, что ищешь: «хочу кроссовки», «зимняя куртка мужская», «xiaomi наушники»
+или по-китайски: «运动鞋». Бот найдёт в Pinduoduo, отсеет мусор и пришлёт лучшие магазины и цены.
+
 Кнопки внизу или команды:
 /status — состояние, телефон, последние обходы
 /scan — обойти сейчас (/scan flash — один раздел)
 /on — включить мониторинг, /off — пауза
 /deals — лучшие находки
 /coupons — купоны
+/search запрос — то же, что написать запрос текстом
 /watch слово [цена] — следить за товаром (без аргументов — список)
 /unwatch слово — перестать следить
 /find слово — найти товар в базе
 /brand [имя] — бренды/производители и их товары
+/shops — лучшие магазины (/shops bad — худшие)
+/quality [N] — порог отсева мусора (0–100)
 /history слово — история цен
 /interval N — обход раз в N минут (мин. 10)
 /shutdown — выключить программу
@@ -475,6 +668,6 @@ HELP = """Панель управления Pinduoduo-ботом
 Бот ничего не покупает и не оплачивает."""
 
 KEYBOARD = [["📊 Статус", "🔍 Обойти сейчас"], ["🔥 Скидки", "🎟 Купоны"],
-            ["👀 Наблюдение", "🏷 Бренды"], ["▶️ Вкл", "⏸ Пауза"], ["❓ Помощь"]]
+            ["👀 Наблюдение", "🏷 Бренды"], ["🏪 Магазины", "⚙️ Фильтр"], ["▶️ Вкл", "⏸ Пауза"], ["❓ Помощь"]]
 BUTTONS = {"📊 Статус": "/status", "🔍 Обойти сейчас": "/scan", "🔥 Скидки": "/deals", "🎟 Купоны": "/coupons",
-           "👀 Наблюдение": "/watch", "🏷 Бренды": "/brand", "❓ Помощь": "/help", "▶️ Вкл": "/on", "⏸ Пауза": "/off"}
+           "👀 Наблюдение": "/watch", "🏷 Бренды": "/brand", "🏪 Магазины": "/shops", "⚙️ Фильтр": "/quality", "❓ Помощь": "/help", "▶️ Вкл": "/on", "⏸ Пауза": "/off"}

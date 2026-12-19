@@ -28,7 +28,7 @@ class TestPanel(unittest.TestCase):
 
     def test_alerts_and_history(self):
         p = {"key": "k1", "title": "测试商品标题很长", "section": "s", "price": 100.0, "final_price": 100.0,
-             "coupon_price": None, "original_price": None, "discount_percent": 0, "promos": [], "sold": ""}
+             "coupon_price": None, "original_price": None, "discount_percent": 0, "promos": [], "sold": "", "quality": 80}
         sent = []
         self.m.scanner.tg.send = lambda t, *a: sent.append(t)
         self.m.scanner.process([p], [])
@@ -55,6 +55,15 @@ class TestBrandExtract(unittest.TestCase):
         self.assertEqual(brand_of("【贝德拉】智能动感单车"), "贝德拉")
         self.assertEqual(brand_of("无线吸尘器", ["美的官方旗舰店"]), "美的")
         self.assertEqual(brand_of("无线吸尘器"), "")
+
+
+class TestTranslate(unittest.TestCase):
+    def test_ru_to_zh(self):
+        from pdd.translate import to_chinese
+        self.assertEqual(to_chinese("Хочу найти себе кроссовки")[0], "运动鞋")
+        self.assertEqual(to_chinese("зимняя куртка")[0], "冬季外套")
+        self.assertEqual(to_chinese("运动鞋 男")[0], "运动鞋 男")
+        self.assertIn("xiaomi", to_chinese("xiaomi наушники")[0])
 
 
 if __name__ == "__main__":

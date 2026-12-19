@@ -28,6 +28,17 @@ DEFAULTS = {
     "notify_new_coupons": True,
     "notify_combos": True,
 
+    # Качество (отсев барахла)
+    "min_quality": 40,               # ниже — «мусор»: не уведомляем и не показываем в /deals
+    "quality_filter": True,          # False — уведомлять обо всём
+    "inspect_details": True,         # заходить в карточку товара, чтобы оценить магазин
+    "max_details_per_scan": 8,       # щадящий лимит заходов в карточки за один обход
+    "details_per_page": 2,
+    "detail_cache_hours": 72,
+    "search_pages": 3,               # сколько экранов результатов поиска читать
+    "search_details": 6,             # сколько карточек открыть при поиске по запросу
+    "dictionary": {},                # свои переводы: {"асикс": "亚瑟士"}        # повторно в ту же карточку не ходим это время
+
     # Telegram
     "tg_token": "",
     "tg_chat_id": "",

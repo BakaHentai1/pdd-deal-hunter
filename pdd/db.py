@@ -41,8 +41,13 @@ class DB:
         self.con.row_factory = sqlite3.Row
         self.con.executescript(SCHEMA)
         cols = {r["name"] for r in self.con.execute("PRAGMA table_info(products)")}
-        if "brand" not in cols:
-            self.con.execute("ALTER TABLE products ADD COLUMN brand TEXT DEFAULT ''")
+        for col, typ in (("brand", "TEXT DEFAULT ''"), ("quality", "INTEGER"), ("shop", "TEXT DEFAULT ''"),
+                         ("shop_type", "TEXT DEFAULT ''"), ("detail_ts", "REAL"), ("quality_note", "TEXT DEFAULT ''")):
+            if col not in cols:
+                self.con.execute(f"ALTER TABLE products ADD COLUMN {col} {typ}")
+        self.con.execute("""CREATE TABLE IF NOT EXISTS shops (
+            name TEXT PRIMARY KEY, shop_type TEXT, score INTEGER, sold_n INTEGER, followers_n INTEGER,
+            good_rate REAL, higher INTEGER, lower INTEGER, badges TEXT, products INTEGER DEFAULT 0, checked REAL)""")
         self.con.commit()
 
     # ---------- товары ----------
@@ -83,6 +88,35 @@ class DB:
         return [dict(r) for r in self.con.execute(
             "SELECT * FROM products WHERE title LIKE ? ORDER BY last_seen DESC LIMIT ?", (f"%{word}%", limit))]
 
+    def set_quality(self, key, quality, shop="", shop_type="", note="", detail=False):
+        if detail:
+            self.con.execute("UPDATE products SET quality=?, shop=?, shop_type=?, quality_note=?, detail_ts=? "
+                             "WHERE key=?", (quality, shop, shop_type, note, time.time(), key))
+        else:
+            self.con.execute("UPDATE products SET quality=? WHERE key=? AND detail_ts IS NULL", (quality, key))
+        self.con.commit()
+
+    def product(self, key):
+        r = self.con.execute("SELECT * FROM products WHERE key=?", (key,)).fetchone()
+        return dict(r) if r else None
+
+    def upsert_shop(self, d, score):
+        if not d.get("shop"):
+            return
+        self.con.execute(
+            "INSERT INTO shops(name, shop_type, score, sold_n, followers_n, good_rate, higher, lower, badges, products, checked) "
+            "VALUES (?,?,?,?,?,?,?,?,?,1,?) ON CONFLICT(name) DO UPDATE SET shop_type=excluded.shop_type, "
+            "score=excluded.score, sold_n=MAX(sold_n, excluded.sold_n), followers_n=MAX(followers_n, excluded.followers_n), "
+            "good_rate=COALESCE(excluded.good_rate, good_rate), higher=excluded.higher, lower=excluded.lower, "
+            "badges=excluded.badges, products=products+1, checked=excluded.checked",
+            (d["shop"], d["shop_type"], score, d["shop_sold_n"], d["followers_n"], d["good_rate"], d["higher"],
+             d["lower"], json.dumps(d["badges"], ensure_ascii=False), time.time()))
+        self.con.commit()
+
+    def shops(self, limit=20, worst=False):
+        order = "ASC" if worst else "DESC"
+        return [dict(r) for r in self.con.execute(f"SELECT * FROM shops ORDER BY score {order} LIMIT ?", (limit,))]
+
     def by_brand(self, word, limit=20):
         return [dict(r) for r in self.con.execute(
             "SELECT * FROM products WHERE brand LIKE ? OR title LIKE ? ORDER BY last_price ASC LIMIT ?",
@@ -93,11 +127,16 @@ class DB:
             "SELECT brand, COUNT(*) n, MIN(last_price) mn FROM products WHERE brand != '' "
             "GROUP BY brand ORDER BY n DESC LIMIT ?", (limit,))]
 
-    def best_deals(self, limit=15, since_hours=48):
+    def best_deals(self, limit=15, since_hours=48, min_quality=0):
         return [dict(r) for r in self.con.execute(
             "SELECT *, CASE WHEN original_price>0 THEN 100.0*(1-last_price/original_price) ELSE 0 END AS disc "
-            "FROM products WHERE last_seen > ? ORDER BY disc DESC, last_price ASC LIMIT ?",
-            (time.time() - since_hours * 3600, limit))]
+            "FROM products WHERE last_seen > ? AND COALESCE(quality, 0) >= ? "
+            "ORDER BY (COALESCE(quality,0) + 1.5*disc + CASE WHEN coupon_price IS NOT NULL THEN 10 ELSE 0 END) DESC "
+            "LIMIT ?", (time.time() - since_hours * 3600, min_quality, limit))]
+
+    def junk_count(self, min_quality, since_hours=48):
+        return self.con.execute("SELECT COUNT(*) FROM products WHERE last_seen > ? AND COALESCE(quality,0) < ?",
+                                (time.time() - since_hours * 3600, min_quality)).fetchone()[0]
 
     # ---------- купоны ----------
     def upsert_coupon(self, c):
