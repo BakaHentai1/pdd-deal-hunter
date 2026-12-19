@@ -25,7 +25,7 @@ class Telegram:
 
     keyboard = None  # JSON reply_markup, задаётся монитором
 
-    def send(self, text, chat_id=None):
+    def send(self, text, chat_id=None, markup=None):
         if not self.enabled:
             print(text)
             return
@@ -37,11 +37,39 @@ class Telegram:
         for i in range(0, len(text), 3900):
             try:
                 params = {"chat_id": cid, "text": text[i:i + 3900], "disable_web_page_preview": "true"}
-                if self.keyboard:
+                last = i + 3900 >= len(text)
+                if markup and last:
+                    params["reply_markup"] = json.dumps(markup, ensure_ascii=False)
+                elif self.keyboard:
                     params["reply_markup"] = self.keyboard
                 self._call("sendMessage", params)
             except Exception as e:  # сеть — не повод падать мониторингу
                 log.error("Telegram send error: %s", e)
+
+    def send_file(self, path, caption="", chat_id=None):
+        """Отправить файл документом (multipart без внешних библиотек)."""
+        import os
+        import uuid
+        cid = chat_id or self.chat_id
+        if not (self.enabled and cid):
+            return False
+        boundary = uuid.uuid4().hex
+        with open(path, "rb") as f:
+            data = f.read()
+        parts = []
+        for k, v in (("chat_id", cid), ("caption", caption)):
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
+        parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; "
+                      f"filename=\"{os.path.basename(path)}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode())
+        body = b"".join(parts) + data + f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(f"https://api.telegram.org/bot{self.token}/sendDocument", data=body,
+                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.loads(r.read().decode()).get("ok", False)
+        except Exception as e:
+            log.error("sendDocument: %s", e)
+            return False
 
     def updates(self, timeout=25):
         params = {"timeout": timeout}
@@ -58,4 +86,11 @@ class Telegram:
             msg = u.get("message") or u.get("edited_message")
             if msg and msg.get("text"):
                 out.append((str(msg["chat"]["id"]), msg["text"].strip()))
+            cb = u.get("callback_query")
+            if cb and cb.get("message"):
+                try:
+                    self._call("answerCallbackQuery", {"callback_query_id": cb["id"], "text": "Принято"}, timeout=10)
+                except Exception:
+                    pass
+                out.append((str(cb["message"]["chat"]["id"]), "cb:" + (cb.get("data") or "")))
         return out

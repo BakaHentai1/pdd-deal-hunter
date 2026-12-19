@@ -42,7 +42,8 @@ class DB:
         self.con.executescript(SCHEMA)
         cols = {r["name"] for r in self.con.execute("PRAGMA table_info(products)")}
         for col, typ in (("brand", "TEXT DEFAULT ''"), ("quality", "INTEGER"), ("shop", "TEXT DEFAULT ''"),
-                         ("shop_type", "TEXT DEFAULT ''"), ("detail_ts", "REAL"), ("quality_note", "TEXT DEFAULT ''")):
+                         ("shop_type", "TEXT DEFAULT ''"), ("detail_ts", "REAL"), ("quality_note", "TEXT DEFAULT ''"),
+                         ("goods_id", "TEXT DEFAULT ''")):
             if col not in cols:
                 self.con.execute(f"ALTER TABLE products ADD COLUMN {col} {typ}")
         self.con.execute("""CREATE TABLE IF NOT EXISTS shops (
@@ -88,10 +89,11 @@ class DB:
         return [dict(r) for r in self.con.execute(
             "SELECT * FROM products WHERE title LIKE ? ORDER BY last_seen DESC LIMIT ?", (f"%{word}%", limit))]
 
-    def set_quality(self, key, quality, shop="", shop_type="", note="", detail=False):
+    def set_quality(self, key, quality, shop="", shop_type="", note="", detail=False, goods_id=""):
         if detail:
-            self.con.execute("UPDATE products SET quality=?, shop=?, shop_type=?, quality_note=?, detail_ts=? "
-                             "WHERE key=?", (quality, shop, shop_type, note, time.time(), key))
+            self.con.execute("UPDATE products SET quality=?, shop=?, shop_type=?, quality_note=?, detail_ts=?, "
+                             "goods_id=COALESCE(NULLIF(?, ''), goods_id) WHERE key=?",
+                             (quality, shop, shop_type, note, time.time(), goods_id, key))
         else:
             self.con.execute("UPDATE products SET quality=? WHERE key=? AND detail_ts IS NULL", (quality, key))
         self.con.commit()

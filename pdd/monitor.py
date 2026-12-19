@@ -9,7 +9,7 @@ import time
 from datetime import datetime
 
 from . import config as config_mod
-from . import extract, quality, translate, ui
+from . import currency, extract, quality, translate, ui
 from .db import DB
 from .device import Device, DeviceError
 from .telegram import Telegram
@@ -21,8 +21,11 @@ class NeedUser(Exception):
     """Капча / логин / проверка безопасности — нужна помощь человека."""
 
 
-def fmt_price(v):
-    return "—" if v is None else (f"¥{v:.2f}".rstrip("0").rstrip("."))
+def fmt_price(v, tenge=True):
+    if v is None:
+        return "—"
+    y = f"¥{v:.2f}".rstrip("0").rstrip(".")
+    return f"{y} (≈{currency.kzt(v)})" if tenge and v else y
 
 
 def fmt_product(p, head=""):
@@ -51,7 +54,11 @@ def fmt_product(p, head=""):
             for c in p["page_coupons"][:4]))
     if p.get("sold"):
         lines.append(p["sold"])
-    lines.append(f"Где: {p.get('section', '')} — найти по названию")
+    gid = p.get("goods_id")
+    if gid:
+        lines.append(f"Открыть: https://mobile.yangkeduo.com/goods.html?goods_id={gid}")
+    else:
+        lines.append(f"Где: {p.get('section', '')}")
     return "\n".join(lines)
 
 
@@ -110,7 +117,7 @@ class Scanner:
 
     # ---------- один раздел ----------
     # ---------- оценка качества ----------
-    def rate_page(self, page_products):
+    def rate_page(self, page_products, inspect=True):
         """Посчитать оценку по карточке; для лучших кандидатов зайти внутрь и оценить магазин."""
         cfg = self.cfg
         for p in page_products:
@@ -119,8 +126,8 @@ class Scanner:
             cached = self.db.product(p["key"])
             if cached and cached.get("detail_ts") and time.time() - cached["detail_ts"] < cfg["detail_cache_hours"] * 3600:
                 p.update(quality=cached["quality"], shop=cached["shop"], shop_type=cached["shop_type"],
-                         quality_note=cached["quality_note"], cached=True)
-        if not cfg.get("inspect_details", True):
+                         quality_note=cached["quality_note"], goods_id=cached.get("goods_id") or "", cached=True)
+        if not inspect or not cfg.get("inspect_details", True):
             return
         cands = [p for p in page_products if not p.get("cached")
                  and p["card_score"] >= cfg["min_quality"] - 25
@@ -149,12 +156,13 @@ class Scanner:
             self.recover_to_list(p)
             return
         all_nodes = list(nodes)
-        # сохраняем последнюю карточку целиком — для настройки разбора
-        self.dev.sh(f"cp {self.cfg['dump_path']} /sdcard/Download/pdd_detail1.xml")
+        # сохраняем последнюю карточку целиком — для настройки разбора (/dumps в Telegram)
+        self.save_dump("detail1")
+        p["goods_id"] = self.goods_id()
         for i in range(2):  # блок магазина обычно ниже отзывов
             self.dev.scroll(ratio=0.5)
             all_nodes += self.snapshot()
-            self.dev.sh(f"cp {self.cfg['dump_path']} /sdcard/Download/pdd_detail{i + 2}.xml")
+            self.save_dump(f"detail{i + 2}")
         d = quality.extract_detail(all_nodes)
         ds = quality.detail_score(d)
         p["quality"] = quality.combined(p["card_score"], ds)
@@ -174,6 +182,23 @@ class Scanner:
         self.db.upsert_shop(d, ds)
         log.info("карточка «%s»: магазин %s, оценка %s", p["title"][:20], d["shop"] or "?", p["quality"])
         self.recover_to_list(p)
+
+    def save_dump(self, name):
+        import shutil
+        try:
+            shutil.copy(self.cfg["dump_path"], os.path.join(self.cfg["data_dir"], f"pdd_{name}.xml"))
+        except OSError as e:
+            log.debug("save_dump: %s", e)
+
+    def goods_id(self):
+        """ID товара из текущей активности (если приложение его отдаёт) — для ссылки на повторное открытие."""
+        try:
+            out = self.dev.sh("dumpsys activity top | grep -oE 'goods_id[=%3D\":]+[0-9]{6,}' | head -3")
+        except Exception:
+            return ""
+        import re as _re
+        m = _re.search(r"(\d{6,})", out)
+        return m.group(1) if m else ""
 
     def recover_to_list(self, p):
         """Вернуться из карточки к списку (с обработкой окна «точно уйти?»)."""
@@ -263,34 +288,79 @@ class Scanner:
             except Exception:
                 log.exception("не удалось вернуть анимации")
 
-    def search(self, keyword, pages=2):
-        """Поиск товара в приложении через ссылку pinduoduo:// (русский/китайский текст без клавиатуры)."""
+    def search(self, keyword, pages=2, inspect=True, depth=None):
+        """Поиск товара в приложении через ссылку pinduoduo://.
+        depth — сколько товаров собрать (листает выдачу, пока не наберёт или выдача не кончится)."""
         self.dev.ensure_app()
         q = urllib.parse.quote(keyword)
         self.dev.sh(f"am start -a android.intent.action.VIEW -p {self.cfg['package']} "
                     f"-d 'pinduoduo://com.xunmeng.pinduoduo/search_result.html?search_key={q}'")
-        time.sleep(4)
+        time.sleep(3)
         nodes = self.snapshot()
-        products = []
-        for page in range(pages):
-            page_products = extract.extract_products(nodes, f"Поиск: {keyword}")
-            self.rate_page(page_products)
-            products += page_products
-            if page + 1 < pages:
-                self.dev.scroll()
+        if self.cfg.get("search_sort_sales", True):
+            tab = ui.find_text(nodes, "销量", exact=True)
+            if tab:  # сортировка по продажам — сверху самые продаваемые
+                self.dev.tap(*tab.center)
+                time.sleep(1.5)
                 nodes = self.snapshot()
-        products = list({p["key"]: p for p in products}.values())
-        log.info("Поиск «%s»: товаров %d", keyword, len(products))
-        self.dev.back()
+        found, stale, screens = {}, 0, 0
+        max_screens = (depth // 2 + 5) if depth else pages
+        while True:
+            page_products = extract.extract_products(nodes, f"Поиск: {keyword}")
+            if not depth:
+                self.rate_page(page_products, inspect=inspect)
+            new = [p for p in page_products if p["key"] not in found]
+            for p in new:
+                found[p["key"]] = p
+            stale = 0 if new else stale + 1
+            screens += 1
+            if (depth and len(found) >= depth) or screens >= max_screens or stale >= 2:
+                break
+            self.dev.scroll(ratio=0.6)
+            nodes = self.snapshot()
+        products = list(found.values())
+        if depth:
+            self.rate_page(products, inspect=False)
+        self.search_screens = screens
+        log.info("Поиск «%s»: товаров %d за %d экранов", keyword, len(products), screens)
+        if inspect and not depth:
+            self.dev.back()
         return products
 
+    def inspect_keys(self, keys, screens=3, direction="up"):
+        """Пройти выдачу (обычно обратно вверх) и открыть карточки нужных товаров."""
+        found = {}
+        for _ in range(screens + 1):
+            nodes = self.snapshot()
+            for p in extract.extract_products(nodes, ""):
+                if p["key"] in keys and p["key"] not in found and self.details_left > 0:
+                    self.details_left -= 1
+                    p["card_score"], p["signals"] = quality.card_score(p)
+                    try:
+                        self.inspect(p)
+                        if p.get("detail"):
+                            found[p["key"]] = p
+                    except NeedUser:
+                        raise
+                    except Exception as e:
+                        log.warning("карточка: %s", e)
+                        self.recover_to_list(p)
+            if len(found) == len(keys) or self.details_left <= 0:
+                break
+            self.dev.scroll(direction, 0.6)
+        self.dev.back()
+        return found
+
     def preflight(self):
-        lvl, charging = self.dev.battery()
-        if 0 <= lvl < self.cfg["min_battery"] and not charging:
-            raise DeviceError(f"батарея {lvl}% — пропускаю обход")
-        self.dev.wake()
-        if self.dev.is_locked():
+        h = self.dev.health()
+        if 0 <= h["battery"] < self.cfg["min_battery"] and not h["charging"]:
+            raise DeviceError(f"батарея {h['battery']}% — пропускаю обход")
+        if not h["screen_on"]:
+            self.dev.wake()
+            h["locked"] = self.dev.is_locked()
+        if h["locked"]:
             raise NeedUser("телефон заблокирован — разблокируй экран")
+        currency.kzt_per_cny(self.db)
 
     def recover(self):
         try:
@@ -309,7 +379,8 @@ class Scanner:
             prev = self.db.upsert_product(p)
             if p.get("quality") is not None:
                 self.db.set_quality(p["key"], p["quality"], p.get("shop", ""), p.get("shop_type", ""),
-                                    p.get("quality_note", ""), detail=bool(p.get("detail")))
+                                    p.get("quality_note", ""), detail=bool(p.get("detail")),
+                                    goods_id=p.get("goods_id", ""))
             if cfg.get("quality_filter", True) and (p.get("quality") or 0) < minq:
                 continue  # барахло — молчим
             fp = p["final_price"]
@@ -449,7 +520,9 @@ class Monitor:
                 if chat != self.tg.chat_id:
                     continue
                 try:
-                    self.tg.send(self.command(text) or "ок", chat)
+                    reply = self.command(text)
+                    if reply:
+                        self.tg.send(reply, chat)
                 except Exception as e:
                     self.tg.send(f"ошибка: {e}", chat)
 
@@ -461,21 +534,62 @@ class Monitor:
                     "например «кроссовки мужские», или /search 运动鞋")
         with self.lock:
             sc = self.scanner
-            sc.details_left = self.cfg.get("search_details", 6)
+            sc.dev.fast = True
             try:
                 sc.preflight()
-                products = sc.search(zh, pages=self.cfg.get("search_pages", 3))
+                # поверхностный отбор по выдаче: продажи, бренд/旗舰店, значки, цена. Карточки не открываем.
+                products = sc.search(zh, inspect=False, depth=int(self.db.get("depth", self.cfg["search_depth"])))
+                sc.dev.back()
+                sc.process(products, [])
             except NeedUser as e:
                 self.set_paused(True, str(e))
                 return f"⛔ Нужна твоя помощь: {e}. Реши на телефоне и нажми ▶️ Вкл"
             finally:
+                sc.dev.fast = False
                 try:
                     sc.dev.anim_restore()
                 except Exception:
                     pass
-            sc.process(products, [])
         if not products:
             return f"По запросу «{zh}» ничего не прочитал. Возможно, поиск по ссылке не сработал — пришли скрин телефона."
+        text, shown = self.search_report(query, zh, unknown, products, top=self.cfg.get("search_top", 8))
+        if shown and self.tg.enabled:
+            btns = [{"text": f"🔎 Изучить {i}", "callback_data": f"inspect:{p['key']}"} for i, p in enumerate(shown, 1)]
+            self.tg.send(text, markup={"inline_keyboard": [btns[i:i + 4] for i in range(0, len(btns), 4)]})
+            return None
+        return text
+
+    def deep_inspect(self, key):
+        """Кнопка «🔎 Изучить»: найти товар заново, открыть карточку и магазин, прислать разбор."""
+        prod = self.db.product(key)
+        if not prod:
+            return "Не нашёл этот товар в базе"
+        with self.lock:
+            sc = self.scanner
+            sc.dev.fast = True
+            sc.details_left = 1
+            try:
+                sc.preflight()
+                sc.search(prod["title"][:30], pages=1, inspect=False)
+                found = sc.inspect_keys({key}, screens=3, direction="down")
+            except NeedUser as e:
+                self.set_paused(True, str(e))
+                return f"⛔ Нужна твоя помощь: {e}"
+            finally:
+                sc.dev.fast = False
+                try:
+                    sc.dev.anim_restore()
+                except Exception:
+                    pass
+            if key not in found:
+                return f"Не смог открыть «{prod['title'][:30]}». Попробуй ещё раз позже или пришли /dumps."
+            p = found[key]
+            p["section"] = prod["section"]
+            sc.process([p], [])
+        minq = self.cfg["min_quality"]
+        return fmt_product(p, f"🔬 Подробный разбор: {quality.verdict(p['quality'], minq)}\n")
+
+    def search_report(self, query, zh, unknown, products, top=8, prelim=True):
         minq = self.cfg["min_quality"]
         good = [p for p in products if (p.get("quality") or 0) >= minq]
         junk = len(products) - len(good)
@@ -488,26 +602,46 @@ class Monitor:
         if unknown:
             head += f"\nНе перевёл: {' '.join(unknown)}"
         if not good:
-            return head + "\n\nНичего не прошло фильтр качества. Снизить порог: /quality 35"
-        cheapest = min(good, key=lambda p: p["final_price"])
+            return head + f"\n\nНичего не прошло фильтр качества ({minq}). Мягче: /quality 40", []
         lines = [head, ""]
         for i, p in enumerate(good[:top], 1):
-            lines.append(fmt_product(p, f"{i}. {quality.verdict(p['quality'], minq)}\n"))
+            if prelim:
+                lines.append(f"{i}. {p['title'][:50]}\n{fmt_price(p['final_price'])} · {p.get('quality')}/100"
+                             + (f" · −{p['discount_percent']}%" if p.get("discount_percent") else "")
+                             + (" · купон" if p.get("coupon_price") else "")
+                             + (f"\n{p['sold']}" if p.get("sold") else ""))
+            else:
+                lines.append(fmt_product(p, f"{i}. {quality.verdict(p['quality'], minq)}\n"))
             lines.append("")
-        lines.append(f"💰 Самый дешёвый из хороших: {cheapest['title'][:40]} — {fmt_price(cheapest['final_price'])}")
-        lines.append("Следить за ценой: /watch " + zh)
-        return "\n".join(lines)
+        if not prelim:
+            cheapest = min(good, key=lambda p: p["final_price"])
+            lines.append(f"💰 Самый дешёвый из хороших: {cheapest['title'][:40]} — {fmt_price(cheapest['final_price'])}")
+            lines.append("Следить за ценой: /watch " + zh)
+        else:
+            lines.append("Нажми «🔎 Изучить N», чтобы бот открыл товар и проверил магазин.")
+        return "\n".join(lines), good[:top]
 
     def command(self, text):
         text = BUTTONS.get(text.strip(), text)
         parts = text.split()
         if not parts:
             return HELP
+        if text.startswith("cb:inspect:"):
+            key = text.split(":", 2)[2]
+            threading.Thread(target=lambda: self.tg.send(self.deep_inspect(key)), daemon=True).start()
+            return "🔬 Открываю товар и магазин… ~30–60 сек, телефон не трогай"
+        if text.startswith("cb:"):
+            return None
         if not text.startswith("/"):
             # свободный текст = поиск товара
-            threading.Thread(target=lambda: self.tg.send(self.product_search(text)), daemon=True).start()
+            def run_search():
+                res = self.product_search(text)
+                if res:
+                    self.tg.send(res)
+            threading.Thread(target=run_search, daemon=True).start()
             zh, _ = translate.to_chinese(text, self.cfg.get("dictionary"))
-            return f"🔎 Ищу «{zh or text}» в Pinduoduo и проверяю магазины… это 2–4 минуты, телефон не трогай"
+            d = self.db.get("depth", self.cfg["search_depth"])
+            return f"🔎 Ищу «{zh or text}», просмотрю ~{d} товаров по продажам… ответ через ~1 мин. Телефон не трогай"
         cmd = parts[0].lower().split("@")[0]
         args = parts[1:]
         if cmd in ("/start", "/help"):
@@ -532,6 +666,21 @@ class Monitor:
             open(self.stop_file, "w").close()
             self.wake.set()
             return "Выключаю программу. Снова запустить: ./start.sh в Termux. (Просто паузу даёт /off)"
+        if cmd == "/dumps":
+            import glob
+            files = sorted(glob.glob(os.path.join(self.cfg["data_dir"], "pdd_*.xml")))
+            if not files:
+                return "Снимков пока нет — сначала поиск или обход"
+            for f in files:
+                self.tg.send_file(f, os.path.basename(f))
+            return f"Отправил {len(files)} файл(ов). Перешли их Claude."
+        if cmd == "/depth":
+            if args:
+                v = max(10, min(200, int(args[0])))
+                self.db.set("depth", v)
+            d = self.db.get("depth", self.cfg["search_depth"])
+            return (f"Глубина поиска: {d} товаров. Примерно {max(1, d // 40)}–{max(2, d // 25)} мин на запрос.\n"
+                    "Изменить: /depth 100 (от 10 до 200)")
         if cmd == "/search":
             if not args:
                 return "Напиши что ищешь: /search кроссовки мужские, или просто «хочу куртку»"
@@ -665,6 +814,8 @@ HELP = """Панель управления Pinduoduo-ботом
 /shops — лучшие магазины (/shops bad — худшие)
 /quality [N] — порог отсева мусора (0–100)
 /history слово — история цен
+/depth N — сколько товаров просматривать при поиске (по умолчанию 60)
+/dumps — прислать снимки экранов товара (для настройки)
 /interval N — обход раз в N минут (мин. 10)
 /shutdown — выключить программу
 

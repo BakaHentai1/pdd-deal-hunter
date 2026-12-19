@@ -80,6 +80,7 @@ def card_score(p):
 
 # ---------- страница товара / магазина ----------
 SHOP_NAME_RE = re.compile(r"([^\s|，,]{2,30}?(?:官方旗舰店|旗舰店|专卖店|专营店|官方店|品牌店|旗舰|店铺|商行|工厂店|的店|店))")
+SHOP_LABELS = ["该商品所属店铺", "所属店铺", "进店逛逛", "进店", "全部商品", "店铺推荐", "关注店铺"]
 RATE_RE = re.compile(r"(描述|物流|服务|质量|商品)[^\d高低]{0,6}(\d\.\d)?\s*(高于同行|低于同行|持平)?")
 GOOD_RATE_RE = re.compile(r"好评率\s*" + _NUM + r"\s*%|" + _NUM + r"\s*%\s*好评")
 
@@ -89,11 +90,22 @@ def extract_detail(nodes):
     texts = [n.label for n in nodes if n.label]
     joined = " ".join(texts)
     shop = ""
-    for t in texts:
+    for i, t in enumerate(texts):
+        if any(lbl in t for lbl in SHOP_LABELS):
+            continue
         m = SHOP_NAME_RE.search(t)
         if m and len(m.group(1)) <= 30 and "进店" not in m.group(1):
             shop = m.group(1)
             break
+    if not shop:
+        # «该商品所属店铺» — это подпись, имя магазина идёт следующим текстом
+        for i, t in enumerate(texts):
+            if any(lbl in t for lbl in SHOP_LABELS):
+                for nxt in texts[i + 1:i + 4]:
+                    if 2 <= len(nxt) <= 30 and not any(l in nxt for l in SHOP_LABELS) and not re.search(r"\d", nxt[:2]):
+                        shop = nxt
+                        break
+                break
     shop_type, type_pts = "", 0
     for k, pts in SHOP_TYPES:
         if k in shop or (k in joined and k in ("官方旗舰店", "旗舰店")):
@@ -141,8 +153,8 @@ def combined(card, detail=None):
 
 
 def verdict(score, minimum):
-    if score >= minimum + 20:
+    if score >= max(70, minimum + 15):
         return "✅ сильный магазин"
     if score >= minimum:
-        return "🟡 нормальный"
+        return "🟡 приемлемо"
     return "🗑 мусор"

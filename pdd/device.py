@@ -52,8 +52,12 @@ class Device:
             raise DeviceError("Shizuku/rish не отвечает: " + out.strip()[:200])
         return out
 
+    fast = False  # режим поиска по запросу: короче паузы
+
     def pause(self, a=None, b=None):
-        lo, hi = self.cfg["action_delay"]
+        lo, hi = self.cfg["action_delay_fast"] if self.fast else self.cfg["action_delay"]
+        if self.fast and a is not None:
+            a, b = a / 2, (b or a) / 2
         time.sleep(random.uniform(a if a is not None else lo, b if b is not None else hi))
 
     # ---------- состояние телефона ----------
@@ -97,10 +101,15 @@ class Device:
         return m.group(1) if m else ""
 
     def health(self):
-        """Сводка для проверки перед обходом."""
-        lvl, plugged = self.battery()
-        return {"battery": lvl, "charging": plugged, "screen_on": self.is_screen_on(),
-                "locked": self.is_locked(), "foreground": self.foreground()}
+        """Сводка для проверки перед обходом — одним вызовом rish."""
+        out = self.sh("dumpsys battery | grep -E 'level:|powered:'; "
+                      "dumpsys power | grep -E 'mWakefulness=|Display Power: state='; "
+                      "dumpsys window | grep -E 'mDreamingLockscreen|isKeyguardShowing|mShowingLockscreen|KeyguardShowing'")
+        lvl = re.search(r"level:\s*(\d+)", out)
+        return {"battery": int(lvl.group(1)) if lvl else -1,
+                "charging": bool(re.search(r"(AC|USB|Wireless) powered:\s*true", out)),
+                "screen_on": "Awake" in out or "state=ON" in out,
+                "locked": bool(re.search(r"(mDreamingLockscreen|isKeyguardShowing|mShowingLockscreen|KeyguardShowing)=true", out))}
 
     # ---------- действия ----------
     def _component(self):
@@ -188,11 +197,10 @@ class Device:
         path = self.cfg["dump_path"]
         last = ""
         for i in range(retries):
-            self.sh(f"rm -f {path}")
             if i == 1 and self.cfg.get("auto_disable_animations", True):
                 self.anim_off()
             flag = " --compressed" if i == 2 else ""
-            last = self.sh(f"uiautomator dump{flag} {path}", timeout=40)
+            last = self.sh(f"rm -f {path}; uiautomator dump{flag} {path}", timeout=40)
             try:
                 with open(path, encoding="utf-8") as f:
                     xml = f.read()
