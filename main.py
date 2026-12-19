@@ -137,8 +137,24 @@ def main():
         from pdd.monitor import Monitor
         print(Monitor(cfg).command("/" + cmd))
     elif cmd == "settoken":
-        config.save_value("tg_token", args[0].strip())
-        print("Токен сохранён. Запусти: python main.py run — и напиши боту /start")
+        token = (args[0] if args else "").strip()
+        from pdd.telegram import Telegram
+        try:
+            me = Telegram(token, "")._call("getMe", {}, timeout=20)["result"]
+        except Exception as e:
+            print(f"❌ Токен не подходит ({e}). Возьми настоящий токен у @BotFather, вида 123456789:AAE...")
+            sys.exit(1)
+        config.save_value("tg_token", token)
+        # остановить уже запущенный мониторинг, чтобы он перезапустился с новым токеном
+        lock = os.path.join(cfg["data_dir"], "run.pid")
+        if os.path.exists(lock):
+            try:
+                os.kill(int(open(lock).read()), 15)
+                os.remove(lock)
+                print("Старый запуск остановлен.")
+            except (OSError, ValueError):
+                pass
+        print(f"✅ Бот @{me.get('username')} подключён. Напиши ему /start после запуска.")
     elif cmd == "stop":
         open(os.path.join(cfg["data_dir"], "STOP"), "w").close()
         print("Сигнал остановки отправлен (сработает после текущего шага/ожидания; Telegram /stop — сразу)")
