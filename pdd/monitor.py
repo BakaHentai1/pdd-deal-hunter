@@ -149,9 +149,12 @@ class Scanner:
             self.recover_to_list(p)
             return
         all_nodes = list(nodes)
-        for _ in range(2):  # блок магазина обычно ниже отзывов
+        # сохраняем последнюю карточку целиком — для настройки разбора
+        self.dev.sh(f"cp {self.cfg['dump_path']} /sdcard/Download/pdd_detail1.xml")
+        for i in range(2):  # блок магазина обычно ниже отзывов
             self.dev.scroll(ratio=0.5)
             all_nodes += self.snapshot()
+            self.dev.sh(f"cp {self.cfg['dump_path']} /sdcard/Download/pdd_detail{i + 2}.xml")
         d = quality.extract_detail(all_nodes)
         ds = quality.detail_score(d)
         p["quality"] = quality.combined(p["card_score"], ds)
