@@ -74,6 +74,23 @@ class TestPanel(unittest.TestCase):
         young = dict(old, age=0, shop_sold_n=800)
         self.assertGreater(quality.detail_score(old) - quality.detail_score(young), 50)
 
+    def test_export(self):
+        from pdd import export, translate
+        self.assertEqual(translate.to_chinese("экспорт кроссовки")[0], "外贸运动鞋")
+        mk = lambda k, t, q: {"key": k, "title": t, "texts": [t], "section": "s", "price": 50, "final_price": 50,
+                              "coupon_price": None, "original_price": None, "discount_percent": 0, "promos": [], "sold": "",
+                              "quality": q}
+        text, shown = self.m.search_report("экспорт кроссовки", "外贸运动鞋", [],
+                                           [mk("a", "外贸出口尾单男士运动鞋实拍", 40), mk("b", "新款男士运动鞋透气跑步鞋", 80)])
+        self.assertEqual([p["key"] for p in shown], ["a"])
+        self.assertIn("📦", text)
+        good = export.check(["外贸尾单运动鞋", "实拍", "吊牌", "洗标", "有图(120)", "和图片一样"], "外贸尾单运动鞋")
+        self.assertTrue(good["verdict"].startswith("✅"))
+        bad = export.check(["外贸运动鞋", "不是外贸 质量很差", "和图片不符", "没有吊牌"], "外贸运动鞋")
+        self.assertTrue(bad["verdict"].startswith("❌"))
+        self.assertIn("Настораживает", export.text(bad))
+        self.assertEqual(export.check(["普通运动鞋"], "普通运动鞋")["verdict"], "")
+
     def test_fit(self):
         self.m.tg.send = lambda *a, **k: None
         self.assertIn("Впиши", self.m.command("/fit"))

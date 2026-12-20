@@ -9,7 +9,7 @@ import threading
 import time
 from datetime import datetime
 
-from . import config as config_mod
+from . import export as exp, config as config_mod
 from . import coupons as cpn
 from . import currency, extract, quality, review, ru, translate, ui
 from .db import DB
@@ -96,6 +96,9 @@ def fmt_deep(p, minq):
     d = p.get("detail_info") or {}
     out = [fmt_product(p, "🔬 Подробный разбор\n"), ""]
     out.append(review.verdict_text(a, d, p.get("quality") or 0, minq))
+    et = exp.text(p.get("export"))
+    if et:
+        out += ["", et]
     params = a.get("params") or {}
     if params:
         vals = ru.translate(list(params.values()))
@@ -237,6 +240,7 @@ class Scanner:
         d = quality.extract_detail(all_nodes)
         all_texts = [n.label for n in all_nodes if n.label]
         p["analysis"] = review.analyze(all_texts, p["title"])
+        p["export"] = exp.check(all_texts, p["title"])
         p["detail_info"] = d
         ds = quality.detail_score(d)
         p["quality"] = quality.combined(p["card_score"], ds)
@@ -875,6 +879,13 @@ class Monitor:
             # только товары этого бренда
             pool = [p for p in products if brand_zh.lower() in (p["title"] + " " + (p.get("brand") or "")).lower()]
             head += f"\nБренд {brand_typed}: оставил только его товары ({len(pool)} из {len(products)})"
+        export_mode = exp.is_export_query(query)
+        if export_mode:
+            # экспорт: только карточки, где он заявлен; у таких магазинов редко бренд, порог мягче
+            pool = [p for p in pool if exp.card_flag(p)]
+            minq = max(20, minq - 15)
+            head += (f"\n📦 Экспорт заявлен в {len(pool)} из {len(products)} карточек. Это только слова продавца: "
+                     "проверку (живые фото, бирка, состав, отзывы) делает «Изучить».")
         good = [p for p in pool if (p.get("quality") or 0) >= minq]
         junk = len(pool) - len(good)
 
@@ -886,15 +897,18 @@ class Monitor:
             def rank(p):
                 return (official(p), p.get("discount_percent") or 0, bool(p.get("coupon_price")), p.get("quality") or 0)
         else:
-            def rank(p):  # качество важнее, затем выгода
+            def rank(p):  # качество важнее, затем выгода; для экспорта — «实拍» (живые фото) в названии
                 return (p.get("quality") or 0) + 1.2 * (p.get("discount_percent") or 0) \
-                    + (8 if p.get("coupon_price") else 0) + (5 if p.get("page_coupons") else 0)
+                    + (8 if p.get("coupon_price") else 0) + (5 if p.get("page_coupons") else 0) \
+                    + (15 if export_mode and "实拍" in p["title"] else 0)
         good.sort(key=rank, reverse=True)
         head += f"\nПросмотрено {len(products)}, мусор отсеян: {junk}"
         if unknown:
             head += f"\nНе перевёл: {' '.join(unknown)}"
         if brand_zh and not pool:
             return head + "\n\nТоваров этого бренда в выдаче не нашёл. Попробуй другой запрос.", []
+        if export_mode and not pool:
+            return head + "\n\nВ выдаче нет карточек с пометкой экспорта (外贸/出口/尾单). Попробуй другое название товара.", []
         if not good:
             return head + f"\n\nНичего не прошло фильтр качества ({minq}). Мягче: /quality 40", []
         lines = [head, ""]
