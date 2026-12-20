@@ -714,6 +714,11 @@ class Monitor:
     def product_search(self, query, top=6, chat=None, fit=None):
         """«хочу кроссовки» → поиск в Pinduoduo → фильтр качества → топ предложений."""
         zh, unknown = translate.to_chinese(query, self.cfg.get("dictionary"))
+        if unknown:  # слов нет в словаре — переводим через Google, чтобы не терять уточнения
+            extra = ru.to_zh(unknown)
+            if extra:
+                zh = (zh + "".join(extra)).strip()
+                unknown = [] if len(extra) == len(unknown) else unknown
         if not zh:
             return (f"Не понял, что искать: {' '.join(unknown)}. Напиши по-китайски или проще, "
                     "например «кроссовки мужские», или /search 运动鞋")
@@ -884,6 +889,11 @@ class Monitor:
             # только товары этого бренда
             pool = [p for p in products if brand_zh.lower() in (p["title"] + " " + (p.get("brand") or "")).lower()]
             head += f"\nБренд {brand_typed}: оставил только его товары ({len(pool)} из {len(products)})"
+        # обязательные признаки из запроса: «без пальцев», «летние», «мужские»… — без них товар не показываем
+        for label, syns in translate.attrs_in(query):
+            keep = [p for p in pool if translate.matches(p["title"], syns)]
+            head += f"\nТолько «{label}»: отбросил {len(pool) - len(keep)} неподходящих"
+            pool = keep
         export_mode = exp.is_export_query(query)
         if export_mode:
             # экспорт: только карточки, где он заявлен; у таких магазинов редко бренд, порог мягче
@@ -914,6 +924,8 @@ class Monitor:
             return head + "\n\nТоваров этого бренда в выдаче не нашёл. Попробуй другой запрос.", []
         if export_mode and not pool:
             return head + "\n\nВ выдаче нет карточек с пометкой экспорта (外贸/出口/尾单). Попробуй другое название товара.", []
+        if not pool:
+            return head + "\n\nПодходящих товаров в выдаче нет. Попробуй сказать иначе или /depth 100, чтобы смотреть больше.", []
         if not good:
             return head + f"\n\nНичего не прошло фильтр качества ({minq}). Мягче: /quality 40", []
         lines = [head, ""]

@@ -208,3 +208,29 @@ def years_ru(n):
         return "меньше года"
     w = "год" if n % 10 == 1 and n % 100 != 11 else "года" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "лет"
     return f"{n} {w}"
+
+
+def to_zh(words):
+    """Русские слова → китайский (Google), с кэшем в базе. Для слов, которых нет в словаре."""
+    out = []
+    for w in words:
+        key = "trzh:" + w
+        if DB is not None:
+            c = DB.get(key)
+            if c:
+                out.append(c)
+                continue
+        try:
+            url = ("https://translate.googleapis.com/translate_a/single?client=gtx&sl=ru&tl=zh-CN&dt=t&q="
+                   + urllib.parse.quote(w))
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            zh = "".join(seg[0] for seg in data[0] if seg and seg[0]).strip()
+        except Exception:
+            zh = ""
+        if zh and re.search(r"[\u4e00-\u9fff]", zh):
+            if DB is not None:
+                DB.set(key, zh)
+            out.append(zh)
+    return out

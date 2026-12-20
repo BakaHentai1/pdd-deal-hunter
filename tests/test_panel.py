@@ -96,6 +96,19 @@ class TestPanel(unittest.TestCase):
         self.assertIn("Настораживает", export.text(bad))
         self.assertEqual(export.check(["普通运动鞋"], "普通运动鞋")["verdict"], "")
 
+    def test_required_attrs(self):
+        from pdd import translate
+        self.assertIn("半指", translate.to_chinese("перчатки без пальцев")[0])
+        mk = lambda k, t: {"key": k, "title": t, "texts": [t], "section": "s", "price": 50, "final_price": 50,
+                           "coupon_price": None, "original_price": None, "discount_percent": 0, "promos": [], "sold": "",
+                           "quality": 70}
+        text, shown = self.m.search_report("перчатки без пальцев", "手套半指", [],
+                                           [mk("a", "战术半指手套男户外骑行"), mk("b", "冬季加绒全指手套保暖")])
+        self.assertEqual([p["key"] for p in shown], ["a"])
+        self.assertIn("без пальцев", text)
+        text, shown = self.m.search_report("перчатки без пальцев", "手套半指", [], [mk("b", "冬季加绒全指手套保暖")])
+        self.assertEqual(shown, [])
+
     def test_fit(self):
         self.m.tg.send = lambda *a, **k: None
         self.assertIn("Впиши", self.m.command("/fit"))
