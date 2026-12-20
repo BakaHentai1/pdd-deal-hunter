@@ -119,6 +119,14 @@ class DB:
         order = "ASC" if worst else "DESC"
         return [dict(r) for r in self.con.execute(f"SELECT * FROM shops ORDER BY score {order} LIMIT ?", (limit,))]
 
+    def recent(self, days=7, limit=1000):
+        rows = [dict(r) for r in self.con.execute(
+            "SELECT * FROM products WHERE last_seen > ? ORDER BY last_seen DESC LIMIT ?",
+            (time.time() - days * 86400, limit))]
+        for r in rows:
+            r["final_price"] = r["last_price"]
+        return rows
+
     def by_brand(self, word, limit=20):
         return [dict(r) for r in self.con.execute(
             "SELECT * FROM products WHERE brand LIKE ? OR title LIKE ? ORDER BY last_price ASC LIMIT ?",

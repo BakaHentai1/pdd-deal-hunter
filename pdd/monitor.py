@@ -10,6 +10,7 @@ import time
 from datetime import datetime
 
 from . import config as config_mod
+from . import coupons as cpn
 from . import currency, extract, quality, review, ru, translate, ui
 from .db import DB
 from .device import Device, DeviceError
@@ -300,6 +301,10 @@ class Scanner:
         nodes = self.open_path(sec.get("path", []))
         products, coupons = [], []
         for page in range(sec.get("pages", 2)):
+            found_c = cpn.parse_screen_text(" ".join(n.label for n in nodes if n.label))
+            if found_c:
+                mine = cpn.dedupe(self.db.get("my_coupons", []) + found_c)
+                self.db.set("my_coupons", mine)
             if sec.get("kind") == "coupons":
                 coupons += extract.extract_coupons(nodes, sec["title"])
             else:
@@ -651,7 +656,7 @@ class Monitor:
         if res:
             self.tg.send(res, chat)
 
-    def product_search(self, query, top=6, chat=None):
+    def product_search(self, query, top=6, chat=None, fit=None):
         """«хочу кроссовки» → поиск в Pinduoduo → фильтр качества → топ предложений."""
         zh, unknown = translate.to_chinese(query, self.cfg.get("dictionary"))
         if not zh:
@@ -688,7 +693,10 @@ class Monitor:
                     pass
         if not products:
             return f"По запросу «{zh}» ничего не прочитал. Возможно, поиск по ссылке не сработал — пришли скрин телефона."
-        text, shown = self.search_report(query, zh, unknown, products, top=self.cfg.get("search_top", 8))
+        if fit:
+            text, shown = self.fit_report(products, fit, f"🔎 «{query}» под твои купоны")
+        else:
+            text, shown = self.search_report(query, zh, unknown, products, top=self.cfg.get("search_top", 8))
         if shown and self.tg.enabled:
             btns = [{"text": f"🔎 Изучить {i}", "callback_data": f"inspect:{p['key']}"} for i, p in enumerate(shown, 1)]
             self.tg.send(text, chat, markup={"inline_keyboard": [btns[i:i + 4] for i in range(0, len(btns), 4)]})
@@ -734,6 +742,47 @@ class Monitor:
         if p.get("partial"):
             res = f"⏱ Частичный разбор ({p['partial']}): успел прочитать не всё.\n" + res
         return res
+
+    def fit_report(self, products, coupons, head, per_coupon=4):
+        """Подобрать товары под каждый купон: цена в «выгодном» диапазоне, качество не ниже порога."""
+        minq = self.cfg["min_quality"]
+        good = [p for p in products if (p.get("quality") or 0) >= minq and p.get("final_price")]
+        lines, shown, used = [head, ""], [], set()
+        for c in cpn.dedupe(coupons):
+            lo, hi = cpn.range_for(c)
+            sweet = cpn.sweet_spot(c)
+            cands = []
+            for p in good:
+                price = p["final_price"]
+                if lo <= price <= hi and p["key"] not in used:
+                    sv = cpn.saving(price, c)
+                    if sv > 0:
+                        cands.append((price - sv, -(p.get("quality") or 0), p, sv))
+            cands.sort(key=lambda x: (x[0], x[1]))
+            lines.append(f"🎟 Купон {cpn.name(c)} — выгоднее всего на товар около {fmt_price(sweet)}")
+            if not cands:
+                lines.append(f"   Подходящих хороших товаров в диапазоне ¥{lo:g}–¥{hi:g} пока нет.")
+                lines.append("")
+                continue
+            for final, _, p, sv in cands[:per_coupon]:
+                used.add(p["key"])
+                shown.append(p)
+                lines.append(f"{len(shown)}. {p['title'][:70]}\n   {fmt_price(p['final_price'], False)} → с купоном "
+                             f"{fmt_price(final)} (экономия ¥{sv:g}) · качество {p.get('quality')}/100")
+            lines.append("")
+        if not shown:
+            lines.append("Под твои купоны в базе ничего нет. Поищи конкретное: /fit носки, /fit зарядка, /fit кроссовки")
+        else:
+            lines.append("Купон применится при оформлении, если он у тебя активирован ([[个人中心]] → [[优惠券]]).")
+            lines.append("Нажми «🔎 Изучить N», чтобы проверить товар и магазин.")
+        return "\n".join(lines), shown[:12]
+
+    def send_with_inspect(self, text, shown, chat):
+        if shown and self.tg.enabled:
+            btns = [{"text": f"🔎 Изучить {i}", "callback_data": f"inspect:{p['key']}"} for i, p in enumerate(shown, 1)]
+            self.tg.send(text, chat, markup={"inline_keyboard": [btns[i:i + 4] for i in range(0, len(btns), 4)]})
+            return None
+        return text
 
     def search_report(self, query, zh, unknown, products, top=8, prelim=True):
         minq = self.cfg["min_quality"]
@@ -865,6 +914,30 @@ class Monitor:
             return f"Отправил {len(files)} файл(ов). Перешли их Claude."
         if cmd in ("/coupon", "/howto", "/kupon"):
             return COUPON_HOWTO
+        if cmd in ("/mycoupons", "/купоны"):
+            if args:
+                parsed = cpn.parse_user(" ".join(args))
+                if not parsed:
+                    return "Не понял. Пример: /mycoupons 99% 10, 50% 10, 5% 100, ¥5 от 50"
+                self.db.set("my_coupons", cpn.dedupe(parsed))
+            mine = self.db.get("my_coupons", [])
+            if not mine:
+                return ("Твоих купонов я пока не знаю. Впиши их так:\n/mycoupons 99% 10, 50% 10, 5% 100\n"
+                        "(99% — скидка, 10 — «скидка до ¥10»). Или бот сам найдёт их при обходе.")
+            return ("Твои купоны:\n" + "\n".join("• " + cpn.name(c) + f" — лучше всего на товар ~{fmt_price(cpn.sweet_spot(c))}"
+                                                  for c in mine) + "\n\nПодобрать товары: /fit или /fit кроссовки")
+        if cmd == "/fit":
+            mine = self.db.get("my_coupons", [])
+            if not mine:
+                return self.command("/mycoupons", chat=chat, owner=owner)
+            if args:
+                q = " ".join(args)
+                note = self.queue_note()
+                threading.Thread(target=self.run_queued,
+                                 args=(lambda: self.product_search(q, chat=chat, fit=mine), chat), daemon=True).start()
+                return f"🔎 Ищу «{q}» и считаю цену с твоими купонами… ~1 мин" + note
+            text, shown = self.fit_report(self.db.recent(7), mine, "🎟 Товары из базы под твои купоны (за 7 дней)")
+            return self.send_with_inspect(text, shown, chat)
         if cmd == "/depth":
             if args:
                 v = max(10, min(200, int(args[0])))
@@ -1005,6 +1078,8 @@ HELP = """Панель управления Pinduoduo-ботом
 /deals — лучшие находки
 /coupons — купоны
 /howto — как воспользоваться купоном
+/mycoupons — мои купоны (вписать: /mycoupons 99% 10, 50% 10, 5% 100)
+/fit [что ищу] — подобрать товары под мои купоны
 /search запрос — то же, что написать запрос текстом
 /watch слово [цена] — следить за товаром (без аргументов — список)
 /unwatch слово — перестать следить
@@ -1022,10 +1097,10 @@ HELP = """Панель управления Pinduoduo-ботом
 
 Бот ничего не покупает и не оплачивает."""
 
-GUEST_COMMANDS = {"/start", "/help", "/deals", "/coupons", "/howto", "/coupon", "/kupon", "/search", "/find",
+GUEST_COMMANDS = {"/fit", "/mycoupons", "/start", "/help", "/deals", "/coupons", "/howto", "/coupon", "/kupon", "/search", "/find",
                   "/history", "/brand", "/shops"}
 
 KEYBOARD = [["📊 Статус", "🔍 Обойти сейчас"], ["🔥 Скидки", "🎟 Купоны"],
-            ["👀 Наблюдение", "🏷 Бренды"], ["🏪 Магазины", "⚙️ Фильтр"], ["▶️ Вкл", "⏸ Пауза"], ["❓ Помощь"]]
+            ["🎟 Под мои купоны", "👀 Наблюдение"], ["🏷 Бренды"], ["🏪 Магазины", "⚙️ Фильтр"], ["▶️ Вкл", "⏸ Пауза"], ["❓ Помощь"]]
 BUTTONS = {"📊 Статус": "/status", "🔍 Обойти сейчас": "/scan", "🔥 Скидки": "/deals", "🎟 Купоны": "/coupons",
-           "👀 Наблюдение": "/watch", "🏷 Бренды": "/brand", "🏪 Магазины": "/shops", "⚙️ Фильтр": "/quality", "❓ Помощь": "/help", "▶️ Вкл": "/on", "⏸ Пауза": "/off"}
+           "👀 Наблюдение": "/watch", "🏷 Бренды": "/brand", "🎟 Под мои купоны": "/fit", "🏪 Магазины": "/shops", "⚙️ Фильтр": "/quality", "❓ Помощь": "/help", "▶️ Вкл": "/on", "⏸ Пауза": "/off"}

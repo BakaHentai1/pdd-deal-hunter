@@ -58,6 +58,18 @@ class TestPanel(unittest.TestCase):
         self.m.command("/deny 42")
         self.assertNotIn("42", self.m.guests())
 
+    def test_fit(self):
+        self.m.tg.send = lambda *a, **k: None
+        self.assertIn("Впиши", self.m.command("/fit"))
+        self.assertIn("99%", self.m.command("/mycoupons 99% 10, 50% 10, 5% 100"))
+        mk = lambda k, t, pr: {"key": k, "title": t, "section": "s", "price": pr, "final_price": pr, "coupon_price": None,
+                               "original_price": None, "discount_percent": 0, "promos": [], "sold": "", "quality": 70}
+        self.m.scanner.process([mk("a", "便宜袜子十双装", 10.5), mk("b", "充电器快充头", 19.9), mk("c", "笔记本电脑", 2100)], [])
+        out = self.m.command("/fit")
+        self.assertIn("便宜袜子", out)
+        self.assertIn("充电器", out)
+        self.assertIn("笔记本", out)
+
 
 class TestBrandExtract(unittest.TestCase):
     def test_brand_of(self):
