@@ -35,11 +35,9 @@ def fmt_price(v, tenge=True):
 
 
 def item_buttons(shown):
-    """Под выдачей: «🔎 Изучить N» (разбор) и «📱 Открыть N» (открыть карточку в Pinduoduo на телефоне)."""
-    ins = [{"text": f"🔎 Изучить {i}", "callback_data": f"inspect:{p['key']}"} for i, p in enumerate(shown, 1)]
-    opn = [{"text": f"📱 Открыть {i}", "callback_data": f"open:{p['key']}"} for i, p in enumerate(shown, 1)]
-    rows = [ins[i:i + 4] for i in range(0, len(ins), 4)] + [opn[i:i + 4] for i in range(0, len(opn), 4)]
-    return {"inline_keyboard": rows}
+    """Под выдачей: «🔎 Изучить N». Ссылки/названия для поиска — прямо в тексте."""
+    ins = [{"text": f"🔎 {i}", "callback_data": f"inspect:{p['key']}"} for i, p in enumerate(shown, 1)]
+    return {"inline_keyboard": [ins[i:i + 4] for i in range(0, len(ins), 4)]}
 
 
 def goods_link(gid):
@@ -48,7 +46,13 @@ def goods_link(gid):
 
 def find_hint(title):
     """Как найти товар руками: китайское название (его можно скопировать) — русское Pinduoduo не поймёт."""
-    return f"Скопируй и вставь в поиск Pinduoduo:\n[[{title[:40]}]]"
+    return f"Найти в Pinduoduo (нажми — скопируется): {{{{{search_key(title)}}}}}"
+
+
+def search_key(title):
+    """Начало китайского названия без 【бренда】 — этого хватает, чтобы поиск PDD нашёл товар."""
+    t = re.sub(r"^【[^】]*】", "", title).strip()
+    return t[:24]
 
 
 def fmt_product(p, head=""):
@@ -86,7 +90,8 @@ def fmt_product(p, head=""):
         lines.append(sold.capitalize())
     gid = p.get("goods_id")
     if gid:
-        lines.append(f"Открыть: {goods_link(gid)}")
+        lines.append(f"🔗 {goods_link(gid)}")
+    lines.append(find_hint(p["title"]))
     return "\n".join(lines)
 
 
@@ -921,15 +926,18 @@ class Monitor:
                                 if p.get("discount_percent") else "")
                              + (" · есть купон" if p.get("coupon_price") else "")
                              + (f"\n{ru.sold_ru(p['sold'])}" if ru.sold_ru(p.get("sold")) else "")
-                             + (f"\n🏪 {p['quality_note']}" if p.get("quality_note") else ""))
+                             + (f"\n🏪 {p['quality_note']}" if p.get("quality_note") else "")
+                             + (f"\n🔗 {goods_link(p['goods_id'])}" if p.get("goods_id") else
+                                f"\n📋 {{{{{search_key(p['title'])}}}}}"))
             else:
                 lines.append(fmt_product(p, f"{i}. {quality.verdict(p['quality'], minq)}\n"))
             lines.append("")
         if brand_zh and not any(official(p) for p in good[:top]):
             lines.append("🏛 Официальный магазин по карточкам не виден. Нажми «Изучить», бот проверит магазин внутри.")
         lines.append(COUPON_SHORT)
-        lines.append("«🔎 Изучить N» — бот проверит магазин (сколько лет на рынке, сколько продал), состав и отзывы.\n"
-                     "«📱 Открыть N» — откроет этот товар в Pinduoduo на телефоне.")
+        lines.append("📋 — нажми на китайское название, оно скопируется; вставь в поиск Pinduoduo.\n"
+                     "«🔎 N» — изучить товар: магазин (сколько лет на рынке, сколько продал), состав, отзывы. "
+                     "После этого в разборе будет прямая ссылка 🔗.")
         return "\n".join(lines), good[:top]
 
     def command(self, text, chat=None, owner=True):

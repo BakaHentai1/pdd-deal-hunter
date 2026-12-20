@@ -1,5 +1,6 @@
 """Минимальный клиент Telegram Bot API на urllib (без внешних библиотек)."""
 import json
+import re
 import logging
 import urllib.parse
 import urllib.request
@@ -27,6 +28,23 @@ class Telegram:
     names = {}       # chat_id → имя пользователя (для запросов доступа)
     transform = None  # функция, через которую проходит весь исходящий текст (перевод на русский)
 
+    @staticmethod
+    def code_entities(chunk):
+        """Убрать метки ⟪…⟫ и вернуть (текст, entities code). Смещения в UTF-16, как требует Telegram."""
+        out, ents, pos = [], [], 0
+        for part in re.split("(\u27ea.*?\u27eb)", chunk):
+            if part.startswith("\u27ea") and part.endswith("\u27eb"):
+                inner = part[1:-1]
+                n = len(inner.encode("utf-16-le")) // 2
+                ents.append({"type": "code", "offset": pos, "length": n})
+                out.append(inner)
+                pos += n
+            else:
+                part = part.replace("\u27ea", "").replace("\u27eb", "")
+                out.append(part)
+                pos += len(part.encode("utf-16-le")) // 2
+        return "".join(out), ents
+
     def send(self, text, chat_id=None, markup=None):
         if self.transform:
             try:
@@ -34,7 +52,7 @@ class Telegram:
             except Exception as e:
                 log.warning("перевод сообщения: %s", e)
         if not self.enabled:
-            print(text)
+            print(self.code_entities(text)[0])
             return
         cid = chat_id or self.chat_id
         if not cid:
@@ -43,7 +61,10 @@ class Telegram:
             return
         for i in range(0, len(text), 3900):
             try:
-                params = {"chat_id": cid, "text": text[i:i + 3900], "disable_web_page_preview": "true"}
+                body, ents = self.code_entities(text[i:i + 3900])
+                params = {"chat_id": cid, "text": body, "disable_web_page_preview": "true"}
+                if ents:
+                    params["entities"] = json.dumps(ents)
                 last = i + 3900 >= len(text)
                 if markup and last:
                     params["reply_markup"] = json.dumps(markup, ensure_ascii=False)

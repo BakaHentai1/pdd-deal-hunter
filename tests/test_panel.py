@@ -68,7 +68,12 @@ class TestPanel(unittest.TestCase):
         hint = self.m.command("cb:open:z", chat="42", owner=False)
         self.assertIn("骆驼男鞋", hint)
         kb = item_buttons([{"key": "z"}])["inline_keyboard"]
-        self.assertEqual(kb[1][0]["callback_data"], "open:z")
+        self.assertEqual(kb[0][0]["callback_data"], "inspect:z")
+        from pdd import ru
+        from pdd.telegram import Telegram
+        body, ents = Telegram.code_entities(ru.russify("📋 {{骆驼男鞋}} ok"))
+        self.assertEqual(body, "📋 骆驼男鞋 ok")
+        self.assertEqual(ents, [{"type": "code", "offset": 3, "length": 4}])
         old = {"type_pts": 30, "shop_sold_n": 500_000, "age": 9, "higher": 0, "lower": 0, "good_rate": None,
                "followers_n": 0, "reviews_n": 0, "badges": [], "bad": []}
         young = dict(old, age=0, shop_sold_n=800)

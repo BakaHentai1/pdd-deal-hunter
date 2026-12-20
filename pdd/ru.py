@@ -158,17 +158,28 @@ KEEP_RE = re.compile(r"\[\[(.+?)\]\]")
 CJK_RUN = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef【】A-Za-z0-9 .+%×*/\-]+")
 
 
+# {{текст}} — показать как есть моноширинным (в Telegram нажатие копирует)
+COPY_RE = re.compile(r"\{\{(.+?)\}\}")
+
+
 def russify(text):
     """Перевести все китайские куски сообщения на русский.
     [[中文]] — оставить как есть (показывается в скобках: нужно, чтобы найти кнопку/товар в приложении)."""
-    if not text or not re.search(r"[\u4e00-\u9fff]", text):
-        return KEEP_RE.sub(r"(\1)", text or "")
+    text = COPY_RE.sub(lambda m: "\u27ea" + m.group(1) + "\u27eb", text or "")
+    if not re.search(r"[\u4e00-\u9fff]", re.sub("\u27ea.*?\u27eb", "", text)):
+        return KEEP_RE.sub(r"(\1)", text)
     kept = []
 
     def hold(m):
         kept.append(m.group(1))
         return f"\u2060{len(kept) - 1}\u2060"
     t = KEEP_RE.sub(hold, text)
+    copies = []
+
+    def hold_copy(m):
+        copies.append(m.group(0))
+        return f"\u2061{len(copies) - 1}\u2061"
+    t = re.sub("\u27ea.*?\u27eb", hold_copy, t)
     segs = list(dict.fromkeys(m.group(0).strip(" .-/") for m in CJK_RUN.finditer(t)
                               if re.search(r"[\u4e00-\u9fff]", m.group(0))))
     mapping = {}
@@ -188,6 +199,7 @@ def russify(text):
             return raw.replace(core, mapping[core])
         return raw
     t = CJK_RUN.sub(sub, t)
+    t = re.sub("\u2061(\\d+)\u2061", lambda m: copies[int(m.group(1))], t)
     return re.sub("\u2060(\\d+)\u2060", lambda m: f"({kept[int(m.group(1))]})", t)
 
 
