@@ -89,6 +89,10 @@ class DB:
         return [dict(r) for r in self.con.execute(
             "SELECT * FROM products WHERE title LIKE ? ORDER BY last_seen DESC LIMIT ?", (f"%{word}%", limit))]
 
+    def set_goods_id(self, key, gid):
+        self.con.execute("UPDATE products SET goods_id=? WHERE key=?", (gid, key))
+        self.con.commit()
+
     def set_quality(self, key, quality, shop="", shop_type="", note="", detail=False, goods_id=""):
         if detail:
             self.con.execute("UPDATE products SET quality=?, shop=?, shop_type=?, quality_note=?, detail_ts=?, "

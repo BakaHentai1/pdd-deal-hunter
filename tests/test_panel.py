@@ -58,6 +58,22 @@ class TestPanel(unittest.TestCase):
         self.m.command("/deny 42")
         self.assertNotIn("42", self.m.guests())
 
+    def test_open_and_shop_age(self):
+        from pdd import quality, translate
+        from pdd.monitor import item_buttons
+        self.assertEqual(translate.to_chinese("Хочу летние кроссовки")[1], [])
+        self.m.scanner.process([{"key": "z", "title": "骆驼男鞋夏季透气运动鞋", "section": "s", "price": 99, "final_price": 99,
+                                 "coupon_price": None, "original_price": None, "discount_percent": 0, "promos": [],
+                                 "sold": "", "quality": 70}], [])
+        hint = self.m.command("cb:open:z", chat="42", owner=False)
+        self.assertIn("骆驼男鞋", hint)
+        kb = item_buttons([{"key": "z"}])["inline_keyboard"]
+        self.assertEqual(kb[1][0]["callback_data"], "open:z")
+        old = {"type_pts": 30, "shop_sold_n": 500_000, "age": 9, "higher": 0, "lower": 0, "good_rate": None,
+               "followers_n": 0, "reviews_n": 0, "badges": [], "bad": []}
+        young = dict(old, age=0, shop_sold_n=800)
+        self.assertGreater(quality.detail_score(old) - quality.detail_score(young), 50)
+
     def test_fit(self):
         self.m.tg.send = lambda *a, **k: None
         self.assertIn("Впиши", self.m.command("/fit"))

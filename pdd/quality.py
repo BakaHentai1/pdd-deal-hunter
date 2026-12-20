@@ -85,6 +85,22 @@ RATE_RE = re.compile(r"(描述|物流|服务|质量|商品)[^\d高低]{0,6}(\d\.
 GOOD_RATE_RE = re.compile(r"好评率\s*" + _NUM + r"\s*%|" + _NUM + r"\s*%\s*好评")
 
 
+AGE_RE = re.compile(r"(?:开店|店龄|入驻|已开店|开店时间)\D{0,4}?(\d{1,2})\s*年|(\d{1,2})\s*年(?:老店|店铺|品牌店)")
+SINCE_RE = re.compile(r"(?:开店|入驻|成立)(?:时间|于)?\D{0,3}((?:19|20)\d\d)\s*年?")
+
+
+def shop_age(joined, year=None):
+    """Сколько лет магазин на рынке (по «开店X年», «X年老店», «开店时间2015年»). None — не нашли."""
+    m = AGE_RE.search(joined)
+    if m:
+        return int(m.group(1) or m.group(2))
+    m = SINCE_RE.search(joined)
+    if m:
+        import time as _t
+        return max(0, (year or _t.localtime().tm_year) - int(m.group(1)))
+    return None
+
+
 def extract_detail(nodes):
     """Разобрать страницу товара (или магазина)."""
     texts = [n.label for n in nodes if n.label]
@@ -122,25 +138,37 @@ def extract_detail(nodes):
     return {
         "shop": shop, "shop_type": shop_type, "type_pts": type_pts, "shop_sold_n": shop_sold,
         "followers_n": followers, "higher": higher, "lower": lower, "good_rate": good_rate,
-        "reviews_n": reviews, "coupons": coupons,
+        "reviews_n": reviews, "coupons": coupons, "age": shop_age(joined),
         "badges": sorted({b for b in STRONG_BADGES + SERVICE_BADGES if b in joined}),
         "bad": sorted({b for b in BAD_SIGNS if b in joined}),
     }
 
 
+def age_points(age):
+    if age is None:
+        return 0
+    return 30 if age >= 8 else 24 if age >= 5 else 16 if age >= 3 else 6 if age >= 1 else -15
+
+
+def shop_sales_points(n):
+    for lim, pts in [(1_000_000, 40), (100_000, 32), (10_000, 20), (1_000, 8)]:
+        if n >= lim:
+            return pts
+    return -10 if n else 0
+
+
 def detail_score(d):
-    score = d["type_pts"]
-    score += _sold_points(d["shop_sold_n"], big=True)
-    score += min(15, 5 * d["higher"]) - 10 * d["lower"]
+    """Главное — сколько магазин на рынке и сколько он продал; остальное — поправки."""
+    score = age_points(d.get("age")) + shop_sales_points(d["shop_sold_n"])
+    score += min(12, d["type_pts"] // 2)
+    score += min(8, 3 * d["higher"]) - 8 * d["lower"]
     if d["good_rate"] is not None:
-        score += 10 if d["good_rate"] >= 98 else (4 if d["good_rate"] >= 95 else (-20 if d["good_rate"] < 90 else 0))
+        score += 6 if d["good_rate"] >= 98 else (2 if d["good_rate"] >= 95 else (-20 if d["good_rate"] < 90 else 0))
     if d["followers_n"] >= 100_000:
-        score += 8
-    elif d["followers_n"] >= 10_000:
         score += 4
     if d["reviews_n"] >= 1000:
-        score += 8
-    score += min(20, 8 * sum(1 for b in d["badges"] if b in STRONG_BADGES))
+        score += 4
+    score += min(10, 5 * sum(1 for b in d["badges"] if b in STRONG_BADGES))
     score -= 15 * len(d["bad"])
     return max(0, min(100, score))
 

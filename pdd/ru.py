@@ -189,3 +189,10 @@ def russify(text):
         return raw
     t = CJK_RUN.sub(sub, t)
     return re.sub("\u2060(\\d+)\u2060", lambda m: f"({kept[int(m.group(1))]})", t)
+
+
+def years_ru(n):
+    if n == 0:
+        return "меньше года"
+    w = "год" if n % 10 == 1 and n % 100 != 11 else "года" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "лет"
+    return f"{n} {w}"

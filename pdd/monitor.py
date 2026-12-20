@@ -34,6 +34,23 @@ def fmt_price(v, tenge=True):
     return f"{y} (≈{currency.kzt(v)})" if tenge and v else y
 
 
+def item_buttons(shown):
+    """Под выдачей: «🔎 Изучить N» (разбор) и «📱 Открыть N» (открыть карточку в Pinduoduo на телефоне)."""
+    ins = [{"text": f"🔎 Изучить {i}", "callback_data": f"inspect:{p['key']}"} for i, p in enumerate(shown, 1)]
+    opn = [{"text": f"📱 Открыть {i}", "callback_data": f"open:{p['key']}"} for i, p in enumerate(shown, 1)]
+    rows = [ins[i:i + 4] for i in range(0, len(ins), 4)] + [opn[i:i + 4] for i in range(0, len(opn), 4)]
+    return {"inline_keyboard": rows}
+
+
+def goods_link(gid):
+    return f"https://mobile.yangkeduo.com/goods.html?goods_id={gid}"
+
+
+def find_hint(title):
+    """Как найти товар руками: китайское название (его можно скопировать) — русское Pinduoduo не поймёт."""
+    return f"Скопируй и вставь в поиск Pinduoduo:\n[[{title[:40]}]]"
+
+
 def fmt_product(p, head=""):
     title_ru = ru.tr1(p["title"])
     lines = [head + title_ru]
@@ -56,6 +73,8 @@ def fmt_product(p, head=""):
             q += f"\nМагазин: {ru.tr1(p['shop'])}"
             if p.get("shop_type"):
                 q += f" — {ru.shop_type_ru(p['shop_type'])}"
+        if p.get("quality_note"):
+            q += f"\n🏪 {p['quality_note']}"
         lines.append(q)
     if p.get("page_coupons"):
         lines.append("Купоны магазина: " + "; ".join(
@@ -67,7 +86,7 @@ def fmt_product(p, head=""):
         lines.append(sold.capitalize())
     gid = p.get("goods_id")
     if gid:
-        lines.append(f"Открыть: https://mobile.yangkeduo.com/goods.html?goods_id={gid}")
+        lines.append(f"Открыть: {goods_link(gid)}")
     return "\n".join(lines)
 
 
@@ -223,10 +242,11 @@ class Scanner:
         p["quality"] = quality.combined(p["card_score"], ds)
         p["shop"], p["shop_type"] = d["shop"], d["shop_type"]
         note = []
+        note.append(f"на рынке {ru.years_ru(d['age'])}" if d.get("age") is not None else "срок на рынке: не указан")
+        note.append(f"продаж магазина {d['shop_sold_n']:,}".replace(",", " ") if d["shop_sold_n"]
+                    else "продажи магазина: не указаны")
         if d["shop_type"]:
-            note.append(d["shop_type"])
-        if d["shop_sold_n"]:
-            note.append(f"продаж магазина {d['shop_sold_n']:,}".replace(",", " "))
+            note.append(ru.shop_type_ru(d["shop_type"]))
         if d["good_rate"] is not None:
             note.append(f"хороших отзывов {d['good_rate']:g}%")
         if d["higher"] or d["lower"]:
@@ -275,6 +295,32 @@ class Scanner:
         import re as _re
         m = _re.search(r"(\d{6,})", out)
         return m.group(1) if m else ""
+
+    def is_goods_page(self, nodes):
+        texts = " ".join(n.label for n in nodes)
+        return any(k in texts for k in ("发起拼单", "单独购买", "进店", "商品评价", "拼单"))
+
+    def open_goods(self, gid):
+        """Открыть карточку по goods_id ссылкой приложения."""
+        self.dev.ensure_app()
+        self.dev.sh(f"am start -a android.intent.action.VIEW -p {self.cfg['package']} "
+                    f"-d 'pinduoduo://com.xunmeng.pinduoduo/goods.html?goods_id={gid}'")
+        time.sleep(3)
+        return self.is_goods_page(self.snapshot())
+
+    def open_key(self, key, screens=3):
+        """Найти карточку в текущей выдаче и нажать на неё; карточку оставляем открытой."""
+        for _ in range(screens + 1):
+            for p in extract.extract_products(self.snapshot(), ""):
+                if p["key"] == key:
+                    self.dev.tap(*p["tap"])
+                    time.sleep(2.5)
+                    nodes = self.snapshot()
+                    if self.is_goods_page(nodes):
+                        return True, self.goods_id()
+                    return False, ""
+            self.dev.scroll("down", 0.6)
+        return False, ""
 
     def recover_to_list(self, p):
         """Вернуться из карточки к списку (с обработкой окна «точно уйти?»)."""
@@ -698,8 +744,7 @@ class Monitor:
         else:
             text, shown = self.search_report(query, zh, unknown, products, top=self.cfg.get("search_top", 8))
         if shown and self.tg.enabled:
-            btns = [{"text": f"🔎 Изучить {i}", "callback_data": f"inspect:{p['key']}"} for i, p in enumerate(shown, 1)]
-            self.tg.send(text, chat, markup={"inline_keyboard": [btns[i:i + 4] for i in range(0, len(btns), 4)]})
+            self.tg.send(text, chat, markup=item_buttons(shown))
             return None
         return text
 
@@ -743,6 +788,44 @@ class Monitor:
             res = f"⏱ Частичный разбор ({p['partial']}): успел прочитать не всё.\n" + res
         return res
 
+    def open_on_phone(self, key):
+        """Кнопка «📱 Открыть»: найти товар в приложении и оставить его карточку открытой. Больше ничего не нажимает."""
+        prod = self.db.product(key)
+        if not prod:
+            return "Не нашёл этот товар в базе"
+        hint = find_hint(prod["title"])
+        with self.lock:
+            sc = self.scanner
+            sc.dev.fast = True
+            sc.cancel = False
+            sc.deadline = time.time() + 60
+            try:
+                sc.preflight()
+                gid = prod.get("goods_id") or ""
+                if gid:
+                    ok = sc.open_goods(gid)
+                else:
+                    sc.search(prod["title"][:30], pages=1, inspect=False, sort=False)
+                    ok, gid = sc.open_key(key)
+            except NeedUser as e:
+                self.set_paused(True, str(e))
+                return f"⛔ Нужна твоя помощь: {e}"
+            except (Cancelled, DeviceError) as e:
+                return f"Не успел открыть ({e}).\n\n{hint}"
+            finally:
+                sc.deadline = None
+                sc.dev.fast = False
+                try:
+                    sc.dev.anim_restore()
+                except Exception:
+                    pass
+        if not ok:
+            return f"Не нашёл карточку в выдаче.\n\n{hint}"
+        if gid:
+            self.db.set_goods_id(key, gid)
+        return ("✅ Открыл товар в Pinduoduo — переключись в приложение.\n\n" + hint
+                + (f"\n\nСсылка (переслать/открыть позже): {goods_link(gid)}" if gid else ""))
+
     def fit_report(self, products, coupons, head, per_coupon=4):
         """Подобрать товары под каждый купон: цена в «выгодном» диапазоне, качество не ниже порога."""
         minq = self.cfg["min_quality"]
@@ -779,8 +862,7 @@ class Monitor:
 
     def send_with_inspect(self, text, shown, chat):
         if shown and self.tg.enabled:
-            btns = [{"text": f"🔎 Изучить {i}", "callback_data": f"inspect:{p['key']}"} for i, p in enumerate(shown, 1)]
-            self.tg.send(text, chat, markup={"inline_keyboard": [btns[i:i + 4] for i in range(0, len(btns), 4)]})
+            self.tg.send(text, chat, markup=item_buttons(shown))
             return None
         return text
 
@@ -824,14 +906,16 @@ class Monitor:
                              + (f" · −{p['discount_percent']}% (было {fmt_price(p['original_price'], False)})"
                                 if p.get("discount_percent") else "")
                              + (" · есть купон" if p.get("coupon_price") else "")
-                             + (f"\n{ru.sold_ru(p['sold'])}" if ru.sold_ru(p.get("sold")) else ""))
+                             + (f"\n{ru.sold_ru(p['sold'])}" if ru.sold_ru(p.get("sold")) else "")
+                             + (f"\n🏪 {p['quality_note']}" if p.get("quality_note") else ""))
             else:
                 lines.append(fmt_product(p, f"{i}. {quality.verdict(p['quality'], minq)}\n"))
             lines.append("")
         if brand_zh and not any(official(p) for p in good[:top]):
             lines.append("🏛 Официальный магазин по карточкам не виден. Нажми «Изучить», бот проверит магазин внутри.")
         lines.append(COUPON_SHORT)
-        lines.append("Нажми «🔎 Изучить N»: бот откроет товар, прочитает состав и отзывы, проверит магазин и скажет, брать или нет.")
+        lines.append("«🔎 Изучить N» — бот проверит магазин (сколько лет на рынке, сколько продал), состав и отзывы.\n"
+                     "«📱 Открыть N» — откроет этот товар в Pinduoduo на телефоне.")
         return "\n".join(lines), good[:top]
 
     def command(self, text, chat=None, owner=True):
@@ -844,6 +928,17 @@ class Monitor:
             note = self.queue_note()
             threading.Thread(target=self.run_queued, args=(lambda: self.deep_inspect(key), chat), daemon=True).start()
             return "🔬 Открываю товар: состав, отзывы, магазин… ~1–1,5 мин" + note
+        if text.startswith("cb:open:"):
+            key = text.split(":", 2)[2]
+            prod = self.db.product(key)
+            if not prod:
+                return "Не нашёл этот товар в базе"
+            if not owner:  # у гостя телефон бота не его — даём название для поиска и ссылку, если есть
+                gid = prod.get("goods_id")
+                return find_hint(prod["title"]) + (f"\n\nИли по ссылке: {goods_link(gid)}" if gid else "")
+            note = self.queue_note()
+            threading.Thread(target=self.run_queued, args=(lambda: self.open_on_phone(key), chat), daemon=True).start()
+            return "📱 Открываю товар в Pinduoduo на телефоне… ~20–40 сек" + note
         if text.startswith("cb:"):
             return None
         if not text.startswith("/"):

@@ -80,7 +80,7 @@ class TestQuality(unittest.TestCase):
         xml = ('<hierarchy><node bounds="[0,0][1080,2000]">'
                '<node text="小米官方旗舰店" bounds="[0,0][500,50]"/><node text="店铺已拼1200万件" bounds="[0,50][500,90]"/>'
                '<node text="描述相符 高于同行" bounds="[0,90][500,120]"/><node text="服务态度 高于同行" bounds="[0,120][500,150]"/>'
-               '<node text="好评率99%" bounds="[0,150][500,180]"/><node text="粉丝52万" bounds="[0,180][500,210]"/>'
+               '<node text="好评率99%" bounds="[0,150][500,180]"/><node text="粉丝52万" bounds="[0,180][500,210]"/><node text="开店9年" bounds="[0,210][500,240]"/>'
                '<node text="发起拼单" bounds="[0,1900][500,2000]"/></node></hierarchy>')
         d = quality.extract_detail(ui.parse(xml))
         self.assertEqual(d["shop"], "小米官方旗舰店")
@@ -88,6 +88,7 @@ class TestQuality(unittest.TestCase):
         self.assertEqual(d["shop_sold_n"], 12000000)
         self.assertEqual(d["higher"], 2)
         self.assertEqual(d["good_rate"], 99)
+        self.assertEqual(d["age"], 9)
         self.assertGreaterEqual(quality.detail_score(d), 80)
 
 
