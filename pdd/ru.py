@@ -15,7 +15,7 @@ _NUM = r"(\d+(?:\.\d+)?)"
 
 # Значки и условия, которые встречаются на карточках
 GLOSSARY = {
-    "百亿补贴": "субсидия платформы (百亿补贴)", "政府补贴": "госсубсидия", "国家补贴": "госсубсидия",
+    "百亿补贴": "субсидия платформы", "政府补贴": "госсубсидия", "国家补贴": "госсубсидия",
     "官方补贴": "субсидия платформы", "无门槛": "без минимальной суммы", "优惠券": "купон", "店铺券": "купон магазина",
     "平台券": "купон платформы", "领券": "взять купон", "券": "купон", "包邮": "бесплатная доставка",
     "秒杀": "флеш-распродажа", "限时": "ограничено по времени", "新人": "для новых покупателей",
@@ -23,7 +23,7 @@ GLOSSARY = {
     "极速退款": "быстрый возврат денег", "假一赔十": "за подделку вернут в 10 раз больше",
     "7天无理由": "возврат 7 дней без причины", "七天无理由": "возврат 7 дней без причины",
     "坏了包退": "вернут, если сломается", "品牌": "бренд", "官方": "официальный", "正品": "оригинал",
-    "品牌授权": "авторизованный продавец бренда", "黑标": "проверенный бренд (黑标)", "大牌": "известный бренд",
+    "品牌授权": "авторизованный продавец бренда", "黑标": "проверенный бренд", "大牌": "известный бренд",
     "源头工厂": "напрямую с фабрики", "金牌店铺": "золотой магазин", "品质": "качество",
     "官方旗舰店": "официальный флагманский магазин", "旗舰店": "флагманский магазин бренда",
     "专卖店": "фирменный магазин", "专营店": "мультибрендовый магазин", "品牌店": "магазин бренда",
@@ -91,6 +91,16 @@ def _gtx(texts):
     return lines if len(lines) == len(texts) else None
 
 
+def _mymemory(texts):
+    out = []
+    for t in texts:
+        url = ("https://api.mymemory.translated.net/get?langpair=zh-CN|ru&q=" + urllib.parse.quote(t[:450]))
+        with urllib.request.urlopen(url, timeout=15) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        out.append((data.get("responseData") or {}).get("translatedText") or t)
+    return out
+
+
 def translate(texts, db=None):
     """Перевести список строк. Возвращает список той же длины (при ошибке — исходные строки)."""
     db = db if db is not None else DB
@@ -98,6 +108,9 @@ def translate(texts, db=None):
     todo = []
     for i, t in enumerate(texts):
         if not t or not re.search(r"[\u4e00-\u9fff]", t):
+            continue
+        if t in GLOSSARY:
+            res[i] = GLOSSARY[t]
             continue
         if t in _cache:
             res[i] = _cache[t]
@@ -117,9 +130,13 @@ def translate(texts, db=None):
             continue
         if batch:
             try:
-                tr = _gtx([texts[j] for j in batch])
-                if tr is None:  # строки склеились — переводим по одной
-                    tr = [(_gtx([texts[j]]) or [texts[j]])[0] for j in batch]
+                try:
+                    tr = _gtx([texts[j] for j in batch])
+                    if tr is None:  # строки склеились — переводим по одной
+                        tr = [(_gtx([texts[j]]) or [texts[j]])[0] for j in batch]
+                except Exception as e:
+                    log.info("Google-перевод недоступен (%s), пробую MyMemory", e)
+                    tr = _mymemory([texts[j] for j in batch])
                 for j, v in zip(batch, tr):
                     v = v.strip() or texts[j]
                     _cache[texts[j]] = res[j] = v
@@ -134,3 +151,41 @@ def translate(texts, db=None):
 
 def tr1(text, db=None):
     return translate([text], db)[0]
+
+
+# ---------- перевод всего исходящего текста ----------
+KEEP_RE = re.compile(r"\[\[(.+?)\]\]")
+CJK_RUN = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef【】A-Za-z0-9 .+%×*/\-]+")
+
+
+def russify(text):
+    """Перевести все китайские куски сообщения на русский.
+    [[中文]] — оставить как есть (показывается в скобках: нужно, чтобы найти кнопку/товар в приложении)."""
+    if not text or not re.search(r"[\u4e00-\u9fff]", text):
+        return KEEP_RE.sub(r"(\1)", text or "")
+    kept = []
+
+    def hold(m):
+        kept.append(m.group(1))
+        return f"\u2060{len(kept) - 1}\u2060"
+    t = KEEP_RE.sub(hold, text)
+    segs = list(dict.fromkeys(m.group(0).strip(" .-/") for m in CJK_RUN.finditer(t)
+                              if re.search(r"[\u4e00-\u9fff]", m.group(0))))
+    mapping = {}
+    need = []
+    for z in segs:
+        if promo_ru(z) != z:  # условия вида 满20减3 — своим словарём
+            mapping[z] = promo_ru(z)
+        else:
+            need.append(z)
+    if need:
+        mapping.update(zip(need, translate(need)))
+
+    def sub(m):
+        raw = m.group(0)
+        core = raw.strip(" .-/")
+        if core in mapping:
+            return raw.replace(core, mapping[core])
+        return raw
+    t = CJK_RUN.sub(sub, t)
+    return re.sub("\u2060(\\d+)\u2060", lambda m: f"({kept[int(m.group(1))]})", t)

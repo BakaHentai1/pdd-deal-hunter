@@ -25,8 +25,14 @@ class Telegram:
 
     keyboard = None  # JSON reply_markup, задаётся монитором
     names = {}       # chat_id → имя пользователя (для запросов доступа)
+    transform = None  # функция, через которую проходит весь исходящий текст (перевод на русский)
 
     def send(self, text, chat_id=None, markup=None):
+        if self.transform:
+            try:
+                text = self.transform(text)
+            except Exception as e:
+                log.warning("перевод сообщения: %s", e)
         if not self.enabled:
             print(text)
             return
@@ -58,7 +64,7 @@ class Telegram:
         with open(path, "rb") as f:
             data = f.read()
         parts = []
-        for k, v in (("chat_id", cid), ("caption", caption)):
+        for k, v in (("chat_id", cid), ("caption", caption)):  # подпись файла не переводим
             parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
         parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; "
                       f"filename=\"{os.path.basename(path)}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode())

@@ -41,7 +41,7 @@ def fmt_product(p, head=""):
         pr += f", было {fmt_price(p['original_price'], False)} (−{p['discount_percent']}%)"
     lines.append(pr)
     if p.get("coupon_price"):
-        lines.append("🎟 Цена уже с купоном — возьми купон на странице товара (кнопка 领券)")
+        lines.append("🎟 Цена уже с купоном — возьми купон на странице товара (красная кнопка [[领券]])")
     promos = [ru.promo_ru(x) for x in p.get("promos") or [] if x not in ("券", "优惠券", "领券")]
     if promos:
         lines.append("Акции: " + ", ".join(dict.fromkeys(promos)))
@@ -90,8 +90,8 @@ def fmt_deep(p, minq):
         out.append("Примеры отзывов:")
         for t in sn:
             out.append(f"— {t[:160]}")
-    out.append("\nНайти в Pinduoduo: скопируй и вставь в поиск приложения ↓")
-    out.append(p["title"][:30])
+    out.append("\nНайти в Pinduoduo — скопируй и вставь в поиск приложения:")
+    out.append("[[" + p["title"][:30] + "]]")
     return "\n".join(out)
 
 
@@ -504,6 +504,8 @@ class Monitor:
         self.db = DB(cfg["data_dir"])
         ru.DB = self.db
         self.tg = Telegram(cfg["tg_token"], cfg["tg_chat_id"])
+        if cfg.get("russian", True):
+            self.tg.transform = ru.russify
         self.scanner = Scanner(cfg, self.db, self.tg)
         self.stop_file = os.path.join(cfg["data_dir"], "STOP")
         self.wake = threading.Event()
@@ -986,10 +988,10 @@ class Monitor:
 
 COUPON_HOWTO = ("🎟 Как получить цену с купоном:\n"
                 "1. Открой товар в Pinduoduo (название для поиска бот присылает в разборе).\n"
-                "2. Рядом с ценой найди красную кнопку 领券 или 立即领取 (значит «взять купон») и нажми.\n"
+                "2. Рядом с ценой найди красную кнопку [[领券]] или [[立即领取]] (значит «взять купон») и нажми.\n"
                 "3. Оформляй заказ как обычно — купон применится сам, цена станет той, что прислал бот.\n"
-                "Свои купоны: вкладка 个人中心 (личный кабинет) → 优惠券 (купоны).")
-COUPON_SHORT = "🎟 «есть купон» = цена уже с купоном; на странице товара нажми 领券. Подробно: /howto"
+                "Свои купоны: вкладка «личный кабинет» [[个人中心]] → «купоны» [[优惠券]].")
+COUPON_SHORT = "🎟 «есть купон» = цена уже с купоном; на странице товара нажми [[领券]]. Подробно: /howto"
 
 HELP = """Панель управления Pinduoduo-ботом
 
