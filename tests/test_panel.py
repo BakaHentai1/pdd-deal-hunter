@@ -109,6 +109,25 @@ class TestPanel(unittest.TestCase):
         text, shown = self.m.search_report("перчатки без пальцев", "手套半指", [], [mk("b", "冬季加绒全指手套保暖")])
         self.assertEqual(shown, [])
 
+    def test_cargo_similar(self):
+        from pdd import cargo, similar
+        self.assertEqual(cargo.weight_of("骆驼男鞋运动鞋"), 1.2)
+        self.assertEqual(cargo.weight_of("半指手套"), 0.15)
+        self.assertIn("2500", self.m.command("/cargo 2500"))
+        mk = lambda k, t, pr, q=70: {"key": k, "title": t, "texts": [t], "section": "s", "price": pr, "final_price": pr,
+                                     "coupon_price": None, "original_price": None, "discount_percent": 0, "promos": [],
+                                     "sold": "", "quality": q}
+        a, b = "骆驼男鞋春季新款透气运动鞋跑步鞋", "骆驼男鞋春季新款透气运动鞋休闲跑步鞋"
+        self.assertGreater(similar.sim(a, b), 0.5)
+        self.assertLess(similar.sim(a, "冬季加绒全指手套保暖"), 0.2)
+        prods = [mk("a", a, 200), mk("b", b, 180), mk("c", "李宁跑步鞋男款缓震", 300), mk("d", "安踏篮球鞋男", 260),
+                 mk("e", "特步休闲鞋男", 240), mk("f", "回力帆布鞋男", 20)]
+        text, shown = self.m.search_report("кроссовки", "运动鞋", [], prods)
+        self.assertIn("повторы склеены: 1", text)
+        self.assertIn("🚚 с доставкой", text)
+        self.assertIn("f", similar.too_cheap(prods))
+        self.m.command("/cargo 0")
+
     def test_fit(self):
         self.m.tg.send = lambda *a, **k: None
         self.assertIn("Впиши", self.m.command("/fit"))

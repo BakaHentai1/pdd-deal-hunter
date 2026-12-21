@@ -9,7 +9,7 @@ import threading
 import time
 from datetime import datetime
 
-from . import export as exp, config as config_mod
+from . import export as exp, cargo, similar, config as config_mod
 from . import coupons as cpn
 from . import currency, extract, quality, review, ru, translate, ui
 from .db import DB
@@ -34,10 +34,23 @@ def fmt_price(v, tenge=True):
     return f"{y} (≈{currency.kzt(v)})" if tenge and v else y
 
 
+CARGO = {"rate": None, "min_kg": 0.0}  # ₸ за кг карго до Казахстана (/cargo)
+
+
+def fmt_cargo(p):
+    """«🚚 с доставкой ≈ 21 500 ₸ (≈1.2 кг)» — если задан тариф карго."""
+    if not CARGO["rate"] or not p.get("final_price"):
+        return ""
+    ship, kg = cargo.cost_kzt(p["title"], CARGO["rate"], CARGO["min_kg"])
+    total = round(p["final_price"] * currency.current()) + ship
+    return f"🚚 с доставкой ≈ {total:,} ₸ (≈{kg:g} кг × {CARGO['rate']:g} ₸)".replace(",", " ")
+
+
 def item_buttons(shown):
-    """Под выдачей: «🔎 Изучить N». Ссылки/названия для поиска — прямо в тексте."""
+    """Под выдачей: «🔎 N» — изучить, «⚖️ N» — сравнить этот товар у разных продавцов."""
     ins = [{"text": f"🔎 {i}", "callback_data": f"inspect:{p['key']}"} for i, p in enumerate(shown, 1)]
-    return {"inline_keyboard": [ins[i:i + 4] for i in range(0, len(ins), 4)]}
+    cmp_ = [{"text": f"⚖️ {i}", "callback_data": f"compare:{p['key']}"} for i, p in enumerate(shown, 1)]
+    return {"inline_keyboard": [ins[i:i + 4] for i in range(0, len(ins), 4)] + [cmp_[i:i + 4] for i in range(0, len(cmp_), 4)]}
 
 
 def goods_link(gid):
@@ -62,6 +75,8 @@ def fmt_product(p, head=""):
     if p.get("original_price") and p.get("discount_percent"):
         pr += f", было {fmt_price(p['original_price'], False)} (−{p['discount_percent']}%)"
     lines.append(pr)
+    if fmt_cargo(p):
+        lines.append(fmt_cargo(p))
     if p.get("coupon_price"):
         lines.append("🎟 Цена уже с купоном — возьми купон на странице товара (красная кнопка [[领券]])")
     promos = [ru.promo_ru(x) for x in p.get("promos") or [] if x not in ("券", "优惠券", "领券")]
@@ -459,7 +474,8 @@ class Scanner:
             screens += 1
             if (depth and len(found) >= depth) or screens >= max_screens or stale >= 2:
                 break
-            self.dev.scroll(ratio=0.6)
+            # длинный свайп: меньше повторов между экранами → меньше дампов (самая медленная часть)
+            self.dev.scroll(ratio=self.cfg.get("search_scroll", 0.7), start=0.85)
             nodes = self.snapshot()
         products = list(found.values())
         if depth:
@@ -573,6 +589,8 @@ class Monitor:
         self._qlock = threading.Lock()
         self._queue = 0
         self.fail_streak = 0
+        self.search_cache = {}  # китайский запрос → (время, товары): повторный поиск мгновенно
+        CARGO.update(self.db.get("cargo", {}) or {})
 
     # ---------- состояние ----------
     @property
@@ -728,12 +746,17 @@ class Monitor:
             sc.cancel = False
             sc.deadline = time.time() + self.cfg.get("search_timeout", 150)
             products = []
+            cached = self.search_cache.get(zh)
             try:
-                sc.preflight()
-                # поверхностный отбор по выдаче: продажи, бренд/旗舰店, значки, цена. Карточки не открываем.
-                products = sc.search(zh, inspect=False, depth=int(self.db.get("depth", self.cfg["search_depth"])))
-                sc.dev.back()
-                sc.process(products, [])
+                if cached and time.time() - cached[0] < self.cfg.get("search_cache_minutes", 30) * 60:
+                    products = cached[1]  # тот же запрос недавно — телефон не трогаем
+                else:
+                    sc.preflight()
+                    # поверхностный отбор по выдаче: продажи, бренд/旗舰店, значки, цена. Карточки не открываем.
+                    products = sc.search(zh, inspect=False, depth=int(self.db.get("depth", self.cfg["search_depth"])))
+                    sc.dev.back()
+                    sc.process(products, [])
+                    self.search_cache[zh] = (time.time(), products)
             except NeedUser as e:
                 self.set_paused(True, str(e))
                 return f"⛔ Нужна твоя помощь: {e}. Реши на телефоне и нажми ▶️ Вкл"
@@ -801,6 +824,77 @@ class Monitor:
         if p.get("partial"):
             res = f"⏱ Частичный разбор ({p['partial']}): успел прочитать не всё.\n" + res
         return res
+
+    def compare(self, key, chat=None):
+        """Кнопка «⚖️»: найти тот же товар у других продавцов и сравнить цену и надёжность."""
+        prod = self.db.product(key)
+        if not prod:
+            return "Не нашёл этот товар в базе"
+        prod["final_price"] = prod.get("final_price") or prod.get("last_price")
+        q = search_key(prod["title"])
+        with self.lock:
+            sc = self.scanner
+            sc.dev.fast = True
+            sc.cancel = False
+            sc.deadline = time.time() + self.cfg.get("search_timeout", 150)
+            try:
+                cached = self.search_cache.get("cmp:" + q)
+                if cached and time.time() - cached[0] < 1800:
+                    products = cached[1]
+                else:
+                    sc.preflight()
+                    products = sc.search(q, inspect=False, sort=False, depth=30)
+                    sc.dev.back()
+                    sc.process(products, [])
+                    self.search_cache["cmp:" + q] = (time.time(), products)
+            except NeedUser as e:
+                self.set_paused(True, str(e))
+                return f"⛔ Нужна твоя помощь: {e}"
+            except Cancelled as e:
+                products = list(sc.found_so_far.values())
+                if not products:
+                    return f"⏹ Сравнение прервано: {e}"
+            except DeviceError as e:
+                return f"⚠️ Телефон не ответил: {e}"
+            finally:
+                sc.deadline = None
+                sc.dev.fast = False
+                try:
+                    sc.dev.anim_restore()
+                except Exception:
+                    pass
+        same = [p for p in products if p["key"] != key and similar.sim(p["title"], prod["title"]) >= 0.4]
+        same.append(dict(prod, this=True))
+        cheap = similar.too_cheap(products)
+        minq = self.cfg["min_quality"]
+        same.sort(key=lambda p: p.get("final_price") or 1e9)
+        reliable = [p for p in same if (p.get("quality") or 0) >= minq and p["key"] not in cheap]
+        best = min(reliable, key=lambda p: p["final_price"]) if reliable else None
+        lines = [f"⚖️ «{ru.tr1(prod['title'])[:60]}»",
+                 f"Нашёл продавцов: {len(same)}. Сначала дешёвые.", ""]
+        titles = ru.translate([p["title"] for p in same[:10]])
+        for i, p in enumerate(same[:10], 1):
+            mark = "👉 " if p.get("this") else ""
+            tag = ("⭐ лучший выбор: дёшево и надёжно" if best is not None and p["key"] == best["key"] else
+                   "⚠️ подозрительно дёшево" if p["key"] in cheap else
+                   "🗑 ненадёжный продавец" if (p.get("quality") or 0) < minq else "")
+            lines.append(f"{i}. {mark}{titles[i - 1][:70]}\n{fmt_price(p['final_price'])} · {p.get('quality')}/100"
+                         + (f" · {ru.sold_ru(p.get('sold'))}" if ru.sold_ru(p.get("sold")) else "")
+                         + (f"\n{tag}" if tag else "")
+                         + (f"\n{fmt_cargo(p)}" if fmt_cargo(p) else "")
+                         + f"\n📋 {{{{{search_key(p['title'])}}}}}")
+            lines.append("")
+        if len(same) == 1:
+            lines.append("Других продавцов этого товара в выдаче не нашёл.")
+        elif best is not None and not best.get("this") and prod.get("final_price"):
+            diff = prod["final_price"] - best["final_price"]
+            if diff > 0:
+                lines.append(f"Выгоднее на ¥{diff:g} (≈{currency.kzt(diff)}) у продавца с ⭐.")
+        shown = [p for p in same[:10] if not p.get("this")][:8]
+        if shown and self.tg.enabled:
+            self.tg.send("\n".join(lines), chat, markup=item_buttons(shown))
+            return None
+        return "\n".join(lines)
 
     def open_on_phone(self, key):
         """Кнопка «📱 Открыть»: найти товар в приложении и оставить его карточку открытой. Больше ничего не нажимает."""
@@ -901,7 +995,10 @@ class Monitor:
             minq = max(20, minq - 15)
             head += (f"\n📦 Экспорт заявлен в {len(pool)} из {len(products)} карточек. Это только слова продавца: "
                      "проверку (живые фото, бирка, состав, отзывы) делает «Изучить».")
-        good = [p for p in pool if (p.get("quality") or 0) >= minq]
+        cheap = similar.too_cheap(pool)
+        for p in pool:  # подозрительно дешёвые (в 2,5 раза дешевле медианы) — штраф
+            p["suspicious"] = p["key"] in cheap
+        good = [p for p in pool if (p.get("quality") or 0) - (20 if p["suspicious"] else 0) >= minq]
         junk = len(pool) - len(good)
 
         def official(p):
@@ -917,7 +1014,17 @@ class Monitor:
                     + (8 if p.get("coupon_price") else 0) + (5 if p.get("page_coupons") else 0) \
                     + (15 if export_mode and "实拍" in p["title"] else 0)
         good.sort(key=rank, reverse=True)
-        head += f"\nПросмотрено {len(products)}, мусор отсеян: {junk}"
+        # один и тот же товар у разных продавцов — показываем один раз, остальных сводкой
+        groups = similar.cluster(good)
+        order = {p["key"]: i for i, p in enumerate(good)}
+        groups.sort(key=lambda g: min(order[p["key"]] for p in g))
+        good = []
+        for g in groups:
+            g.sort(key=lambda p: order[p["key"]])
+            g[0]["twins"] = g[1:]
+            good.append(g[0])
+        dup = sum(len(x["twins"]) for x in good)
+        head += f"\nПросмотрено {len(products)}, мусор отсеян: {junk}" + (f", повторы склеены: {dup}" if dup else "")
         if unknown:
             head += f"\nНе перевёл: {' '.join(unknown)}"
         if brand_zh and not pool:
@@ -938,6 +1045,11 @@ class Monitor:
                                 if p.get("discount_percent") else "")
                              + (" · есть купон" if p.get("coupon_price") else "")
                              + (f"\n{ru.sold_ru(p['sold'])}" if ru.sold_ru(p.get("sold")) else "")
+                             + (f"\n{fmt_cargo(p)}" if fmt_cargo(p) else "")
+                             + ("\n⚠️ подозрительно дёшево по сравнению с похожими" if p.get("suspicious") else "")
+                             + (f"\n👥 ещё {len(p['twins'])} продавц. этого товара: "
+                                f"¥{min(t['final_price'] for t in p['twins']):g}–¥{max(t['final_price'] for t in p['twins']):g}"
+                                if p.get("twins") else "")
                              + (f"\n🏪 {p['quality_note']}" if p.get("quality_note") else "")
                              + (f"\n🔗 {goods_link(p['goods_id'])}" if p.get("goods_id") else
                                 f"\n📋 {{{{{search_key(p['title'])}}}}}"))
@@ -948,8 +1060,8 @@ class Monitor:
             lines.append("🏛 Официальный магазин по карточкам не виден. Нажми «Изучить», бот проверит магазин внутри.")
         lines.append(COUPON_SHORT)
         lines.append("📋 — нажми на китайское название, оно скопируется; вставь в поиск Pinduoduo.\n"
-                     "«🔎 N» — изучить товар: магазин (сколько лет на рынке, сколько продал), состав, отзывы. "
-                     "После этого в разборе будет прямая ссылка 🔗.")
+                     "«🔎 N» — изучить товар: магазин (сколько лет на рынке, сколько продал), состав, отзывы, прямая ссылка 🔗.\n"
+                     "«⚖️ N» — сравнить этот товар у разных продавцов: где дешевле и надёжнее.")
         return "\n".join(lines), good[:top]
 
     def command(self, text, chat=None, owner=True):
@@ -962,6 +1074,11 @@ class Monitor:
             note = self.queue_note()
             threading.Thread(target=self.run_queued, args=(lambda: self.deep_inspect(key), chat), daemon=True).start()
             return "🔬 Открываю товар: состав, отзывы, магазин… ~1–1,5 мин" + note
+        if text.startswith("cb:compare:"):
+            key = text.split(":", 2)[2]
+            note = self.queue_note()
+            threading.Thread(target=self.run_queued, args=(lambda: self.compare(key, chat), chat), daemon=True).start()
+            return "⚖️ Ищу этот товар у других продавцов… ~1 мин" + note
         if text.startswith("cb:open:"):
             key = text.split(":", 2)[2]
             prod = self.db.product(key)
@@ -1067,6 +1184,21 @@ class Monitor:
                 return f"🔎 Ищу «{q}» и считаю цену с твоими купонами… ~1 мин" + note
             text, shown = self.fit_report(self.db.recent(7), mine, "🎟 Товары из базы под твои купоны (за 7 дней)")
             return self.send_with_inspect(text, shown, chat)
+        if cmd == "/cargo":
+            if args:
+                try:
+                    rate = float(args[0].replace(",", "."))
+                    mkg = float(args[1].replace(",", ".")) if len(args) > 1 else 0.0
+                except ValueError:
+                    return "Формат: /cargo 2500 — тариф ₸ за кг; /cargo 2500 1 — с минимальным весом 1 кг; /cargo 0 — выключить"
+                CARGO.update(rate=rate or None, min_kg=mkg)
+                self.db.set("cargo", dict(CARGO))
+            if not CARGO["rate"]:
+                return ("🚚 Доставка карго не учитывается. Задай тариф своего карго: /cargo 2500 (₸ за кг), "
+                        "можно с минимальным весом: /cargo 2500 1")
+            return (f"🚚 Карго: {CARGO['rate']:g} ₸/кг" + (f", минимум {CARGO['min_kg']:g} кг" if CARGO["min_kg"] else "")
+                    + ".\nВес бот прикидывает по типу товара (кроссовки ≈1,2 кг, куртка ≈1 кг, перчатки ≈0,15 кг). "
+                      "Выключить: /cargo 0")
         if cmd == "/depth":
             if args:
                 v = max(10, min(200, int(args[0])))
@@ -1218,6 +1350,7 @@ HELP = """Панель управления Pinduoduo-ботом
 /quality [N] — порог отсева мусора (0–100)
 /history слово — история цен
 /depth N — сколько товаров просматривать при поиске (по умолчанию 60)
+/cargo 2500 — тариф карго ₸/кг: бот покажет цену с доставкой (/cargo 0 — выключить)
 /log — последние строки журнала (если что-то зависло)
 /dumps — прислать снимки экранов товара (для настройки)
 /interval N — обход раз в N минут (мин. 10)

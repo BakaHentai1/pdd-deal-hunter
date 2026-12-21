@@ -158,10 +158,10 @@ class Device:
     def home(self):
         self.sh("input keyevent KEYCODE_HOME")
 
-    def scroll(self, direction="down", ratio=0.45):
+    def scroll(self, direction="down", ratio=0.45, start=0.75):
         w, h = self.screen_size()
         x = w // 2 + random.randint(-40, 40)
-        y1, y2 = int(h * 0.75), int(h * (0.75 - ratio))
+        y1, y2 = int(h * start), int(h * max(0.1, start - ratio))
         if direction == "up":
             y1, y2 = y2, y1
         self.sh(f"input swipe {x} {y1} {x} {y2} {random.randint(350, 600)}")
