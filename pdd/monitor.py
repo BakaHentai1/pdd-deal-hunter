@@ -116,6 +116,9 @@ def fmt_deep(p, minq):
     d = p.get("detail_info") or {}
     out = [fmt_product(p, "🔬 Подробный разбор\n"), ""]
     out.append(review.verdict_text(a, d, p.get("quality") or 0, minq))
+    dt = p.get("defect") or ""
+    if dt:
+        out += ["", dt]
     et = exp.text(p.get("export"))
     if et:
         out += ["", et]
@@ -253,7 +256,8 @@ class Scanner:
                 all_nodes += self.snapshot()
                 self.save_dump(f"detail{i + 2}")
             if not self.deadline or self.deadline - time.time() > 25:
-                all_nodes += self.read_reviews(all_nodes)
+                special = any(sg in p["title"] for _, _, _, signs in exp.SPECIAL for sg in signs)
+                all_nodes += self.read_reviews(all_nodes, screens=4 if special else 1)
         except Cancelled as e:
             log.info("разбор прерван (%s) — отдаю то, что успел прочитать", e)
             p["partial"] = str(e)
@@ -261,6 +265,7 @@ class Scanner:
         all_texts = [n.label for n in all_nodes if n.label]
         p["analysis"] = review.analyze(all_texts, p["title"])
         p["export"] = exp.check(all_texts, p["title"])
+        p["defect"] = exp.defect_text(p["title"], all_texts)
         p["detail_info"] = d
         ds = quality.detail_score(d)
         p["quality"] = quality.combined(p["card_score"], ds)
@@ -282,8 +287,8 @@ class Scanner:
         log.info("карточка «%s»: магазин %s, оценка %s", p["title"][:20], d["shop"] or "?", p["quality"])
         self.recover_to_list(p)
 
-    def read_reviews(self, seen_nodes):
-        """Открыть список отзывов (商品评价 / 查看全部评价), прочитать 2 экрана, вернуться."""
+    def read_reviews(self, seen_nodes, screens=1):
+        """Открыть список отзывов (商品评价 / 查看全部评价), прочитать screens экранов, вернуться."""
         nodes = self.snapshot()
         target = None
         for key in ("查看全部评价", "全部评价", "商品评价", "条评价"):
@@ -298,6 +303,12 @@ class Scanner:
         try:
             got += self.snapshot()
             self.save_dump("reviews1")
+            for i in range(screens - 1):  # уценка/распродажа: отзывы решают — читаем больше
+                if self.deadline and self.deadline - time.time() < 12:
+                    break
+                self.dev.scroll(ratio=0.7, start=0.85)
+                got += self.snapshot()
+                self.save_dump(f"reviews{i + 2}")
         finally:
             self.dev.back()
             time.sleep(1)
@@ -731,7 +742,10 @@ class Monitor:
 
     def product_search(self, query, top=6, chat=None, fit=None):
         """«хочу кроссовки» → поиск в Pinduoduo → фильтр качества → топ предложений."""
-        zh, unknown = translate.to_chinese(query, self.cfg.get("dictionary"))
+        modes = exp.special_modes(query)
+        zh, unknown = translate.to_chinese(exp.strip_special(query) if modes else query, self.cfg.get("dictionary"))
+        if modes:  # 微瑕 / 清仓 + товар
+            zh = " ".join(z for _, z, _ in modes) + " " + zh
         if unknown:  # слов нет в словаре — переводим через Google, чтобы не терять уточнения
             extra = ru.to_zh(unknown)
             if extra:
@@ -988,6 +1002,16 @@ class Monitor:
             keep = [p for p in pool if translate.matches(p["title"], syns)]
             head += f"\nТолько «{label}»: отбросил {len(pool) - len(keep)} неподходящих"
             pool = keep
+        modes = exp.special_modes(query)
+        for label, _, signs in modes:
+            keep = [p for p in pool if any(sg in p["title"] + " ".join(p.get("texts", [])) for sg in signs)]
+            head += (f"\n🏷 Режим «{label}»: подходят {len(keep)} из {len(pool)}. Бренд у таких часто не пишут. "
+                     "Главное — отзывы: сверху товары, где их больше. Жми 🔎 — бот прочитает 4 экрана отзывов и найдёт жалобы на дефект.")
+            pool = keep
+        if modes:
+            minq = max(20, minq - 15)  # нет бренда — не повод считать мусором
+            for p in pool:
+                p["reviews_n"] = quality.card_signals(p)["reviews_n"]
         export_mode = exp.is_export_query(query)
         if export_mode:
             # экспорт: только карточки, где он заявлен; у таких магазинов редко бренд, порог мягче
@@ -1010,6 +1034,8 @@ class Monitor:
                 return (official(p), p.get("discount_percent") or 0, bool(p.get("coupon_price")), p.get("quality") or 0)
         else:
             def rank(p):  # качество важнее, затем выгода; для экспорта — «实拍» (живые фото) в названии
+                if modes:  # уценка/распродажа: сначала товары с отзывами — без них дефект не проверить
+                    return (min(p.get("reviews_n") or 0, 5000) ** 0.5) * 2 + (p.get("quality") or 0)
                 return (p.get("quality") or 0) + 1.2 * (p.get("discount_percent") or 0) \
                     + (8 if p.get("coupon_price") else 0) + (5 if p.get("page_coupons") else 0) \
                     + (15 if export_mode and "实拍" in p["title"] else 0)
@@ -1047,6 +1073,8 @@ class Monitor:
                              + (f"\n{ru.sold_ru(p['sold'])}" if ru.sold_ru(p.get("sold")) else "")
                              + (f"\n{fmt_cargo(p)}" if fmt_cargo(p) else "")
                              + ("\n⚠️ подозрительно дёшево по сравнению с похожими" if p.get("suspicious") else "")
+                             + ((f"\n💬 отзывов: {p['reviews_n']:,}".replace(",", " ") if p["reviews_n"] else
+                                 "\n⚠️ отзывов нет — дефект не проверить, лучше не брать") if "reviews_n" in p else "")
                              + (f"\n👥 ещё {len(p['twins'])} продавц. этого товара: "
                                 f"¥{min(t['final_price'] for t in p['twins']):g}–¥{max(t['final_price'] for t in p['twins']):g}"
                                 if p.get("twins") else "")

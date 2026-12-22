@@ -69,7 +69,7 @@ def extract_reviews(texts):
         if m:
             total = max(total, parse_count(m.group(1)))
     snippets = [t for t in texts if len(re.findall(r"[\u4e00-\u9fff]", t)) >= 12 and not TAG_RE.match(t)]
-    return {"tags": tags, "total": total, "snippets": snippets[:12]}
+    return {"tags": tags, "total": total, "snippets": snippets[:30]}
 
 
 def analyze(texts, title=""):

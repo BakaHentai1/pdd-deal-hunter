@@ -128,6 +128,19 @@ class TestPanel(unittest.TestCase):
         self.assertIn("f", similar.too_cheap(prods))
         self.m.command("/cargo 0")
 
+    def test_defect_clearance(self):
+        from pdd import export
+        self.assertEqual(export.special_modes("уценка кроссовки")[0][1], "微瑕")
+        self.assertEqual(export.strip_special("уценка кроссовки"), "кроссовки")
+        mk = lambda k, t: {"key": k, "title": t, "texts": [t], "section": "s", "price": 50, "final_price": 50,
+                           "coupon_price": None, "original_price": None, "discount_percent": 0, "promos": [], "sold": "",
+                           "quality": 40}
+        text, shown = self.m.search_report("распродажа куртки", "清仓 外套", [],
+                                           [mk("a", "清仓断码男士外套冬季"), mk("b", "新款男士外套冬季加厚")])
+        self.assertEqual([p["key"] for p in shown], ["a"])
+        self.assertIn("распродажа остатков", text)
+        self.assertIn("пятна", export.defect_text("微瑕运动鞋", ["鞋子有一点污渍"]))
+
     def test_fit(self):
         self.m.tg.send = lambda *a, **k: None
         self.assertIn("Впиши", self.m.command("/fit"))
